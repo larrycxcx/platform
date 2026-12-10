@@ -286,7 +286,9 @@ The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tune
 
   Otherwise new pods are refused with "exceeded quota". Each project's SPEC shows its calculation
   and its tests check it; the table follows them (order-ops: its SPEC §14.3; chess-coach: its
-  platform requirements §3.2; zonebreaker: three pods of 150m / 128Mi limits during a rollout).
+  platform requirements §3.2; zonebreaker: four pods during a rollout, each requesting 20m / 32Mi
+  with limits 120m / 128Mi, so 80m / 128Mi requested and 480m / 512Mi as limits; memory is exactly
+  at the quota, so a sidecar or a larger memory limit needs a quota change first).
 - Requests must fit the node (sum of CPU requests ≤ about 1.8 cores, today ~1.75). Limits may
   exceed it; that is overcommit, acceptable for low-traffic personal projects.
 - chess-coach is CPU-bound (engine analysis) and caps its own concurrency (engine pool size, one
@@ -352,7 +354,7 @@ Project notes:
   access needed.
 - **zonebreaker**: static nginx (`nginx-unprivileged`), no database, no Job, no Secret. Today a
   NodePort Service on 30090 and its own HTTPS on 8443 in its own kind cluster, with image tag
-  `local`. Needs a ClusterIP Service, an HTTPRoute, changing tags, CPU limit 150m per pod, and LAN
+  `local`. Needs a ClusterIP Service, an HTTPRoute, changing tags, CPU limit 120m per pod (§8), and LAN
   mode (§4.1) for phone testing, which replaces its own 8443 port. Its CI exports the game with
   Godot before building the image.
 - **chess-coach**: one FastAPI process with a Stockfish pool. Uses `Recreate` (§6) until it runs

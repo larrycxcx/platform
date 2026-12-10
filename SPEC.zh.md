@@ -260,7 +260,8 @@ deploy/
 
   否则新 Pod 会因为 "exceeded quota" 被拒绝。每个项目的 SPEC 写明自己的计算过程，并由测试检查；
   上表以它们为准（order-ops 见其 SPEC §14.3；chess-coach 见其平台需求 §3.2；zonebreaker：滚动
-  更新时 3 个 Pod，每个 limits 150m / 128Mi）。
+  更新时 4 个 Pod，每个 requests 20m / 32Mi、limits 120m / 128Mi，合计 requests 80m / 128Mi、
+  limits 480m / 512Mi；内存正好等于配额，所以加 sidecar 或调大内存 limit 之前要先改配额）。
 - requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核，目前约 1.75）。limits 可以
   超过，这叫超额分配（overcommit），对访问量小的个人项目可以接受。
 - chess-coach 是 CPU 密集型的（引擎分析），自己限制并发数（引擎池大小，每个引擎一个线程），
@@ -320,7 +321,7 @@ deploy/
   服务器需要在 hosts 文件里加 `order-ops.localhost`（§4）。不需要局域网访问。
 - **zonebreaker**：静态 nginx（`nginx-unprivileged`），没有数据库、Job 和 Secret。现在在自己的
   kind 集群里用 NodePort 30090 的 Service，并在 8443 上自带 HTTPS，镜像 tag 是 `local`。需要改成
-  ClusterIP Service，加上 HTTPRoute，tag 每次不同，每个 Pod 的 CPU limit 为 150m，并用局域网模式
+  ClusterIP Service，加上 HTTPRoute，tag 每次不同，每个 Pod 的 CPU limit 为 120m（§8），并用局域网模式
   （§4.1）在手机上测试，替代它自己的 8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。
 - **chess-coach**：一个 FastAPI 进程加一个 Stockfish 进程池。在换成 PostgreSQL 并在数据库里认领
   复盘任务之前，使用 `Recreate`（§6）；复制 PostgreSQL 模板；把 SQLite 数据导入一次。迁移时删除
