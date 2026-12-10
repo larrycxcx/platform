@@ -1,0 +1,19 @@
+# The one Gateway of the cluster (SPEC §3.2). Its Envoy Service keeps Envoy Gateway's default type,
+# LoadBalancer, which k3s's ServiceLB publishes on the node's port 80 locally and in the cloud.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: gateway
+spec:
+  gatewayClassName: envoy
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              gateway-access: "true"

@@ -1,0 +1,6 @@
+# Cloud cluster (SPEC §10, Phase 4). A shell for now: the HTTPS listener, the HTTP-to-HTTPS
+# redirect and cert-manager's issuer are added in the cloud phase.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base

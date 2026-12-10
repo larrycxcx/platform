@@ -1,0 +1,5 @@
+# Local and CI clusters: the base as it is (one HTTP listener).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base

@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test   # kubectl ships with the runner
+
+  cluster:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      K3D_VERSION: v5.9.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install k3d
+        run: |
+          curl -fsSLo k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          sudo install -m 0755 k3d /usr/local/bin/k3d
+      - run: make up
+      - run: make verify
+      - name: Diagnostics on failure
+        if: failure()
+        run: |
+          kubectl --context k3d-apps get pods -A -o wide
+          kubectl --context k3d-apps get gateway,httproute -A -o yaml
+          kubectl --context k3d-apps get events -A --sort-by=.lastTimestamp | tail -40

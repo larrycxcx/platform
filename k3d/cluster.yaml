@@ -1,0 +1,35 @@
+# The shared local cluster (SPEC §2, §7.2). `make up` copies this file to .k3d-cluster.yaml with
+# CLUSTER, HOST_HTTP_PORT and REGISTRY_PORT filled in; the values below are the defaults.
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: apps
+servers: 1
+agents: 0
+image: rancher/k3s:v1.36.6-k3s1   # K3S_VERSION: the same release locally, in CI and in the cloud
+ports:
+  # Host 127.0.0.1:8088 -> k3d's load balancer :80 -> ServiceLB -> the Envoy Service of Gateway "public".
+  - port: 127.0.0.1:8088:80
+    nodeFilters:
+      - loadbalancer
+registries:
+  create:
+    name: apps-registry
+    host: 127.0.0.1
+    hostPort: "5005"
+  # Images are pushed from the host as localhost:5005/<name>:<tag>. This mirror makes the cluster
+  # pull the same reference from the registry container, so manifests use one image name.
+  config: |
+    mirrors:
+      "localhost:5005":
+        endpoint:
+          - http://apps-registry:5000   # the registry container's name (k3d adds no prefix)
+options:
+  k3s:
+    extraArgs:
+      - arg: --disable=traefik   # the platform uses Envoy Gateway (SPEC §3)
+        nodeFilters:
+          - server:*
+  kubeconfig:
+    updateDefaultKubeconfig: true
+    switchCurrentContext: false
