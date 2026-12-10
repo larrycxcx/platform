@@ -2,17 +2,19 @@
 
 > 本文是 `SPEC.md` 的中文译本，供阅读参考。以英文版为准。
 
-状态：草稿，待审阅。本文档由所有运行在这个平台上的项目共用（目前有 order-ops、zonebreaker、
-chess-coach，以后还有 homepage）。各项目自己的 SPEC 引用本文档，不再重复其内容。修改在这里
-（`platform` 仓库）进行，然后推广到各个项目。标注 **待定** 的部分，需要在用到它的阶段之前做出
-决定。
+状态：草稿，第 2 版（2026-12-10）。第 2 版纳入了 chess-coach（`docs/platform-requirements.md`）和
+zonebreaker（`deploy/zonebreaker-platform-spec.md`）提出的需求，以及迁移 order-ops 的经验。本文档
+由所有运行在这个平台上的项目共用（目前有 order-ops、zonebreaker、chess-coach，以后还有
+homepage）。各项目自己的 SPEC 引用本文档，不再重复其内容。修改在这里（`platform` 仓库）进行，
+然后推广到各个项目。标注 **待定** 的部分，需要在用到它的阶段之前做出决定。
 
 ## 1. 目标
 
 - **到处都是同一种结构。** 本地集群、CI 集群和云上集群有相同的分层、相同的 Kubernetes 发行版
   和版本、相同的入口。差异只放在 overlay 里。
 - **各项目是独立的租户。** 每个项目拥有一个命名空间，可以单独部署、更新或删除，不影响其他项目。
-- **共用的部分只有一个负责方。** 网关、网关控制器和其他集群级组件只在这里定义一次。
+- **共用的部分只有一个负责方。** 网关、网关控制器和其他集群级组件只在这里定义一次；检查应用层
+  是否越界的工具也一样。
 
 暂时不做：多节点集群、服务网格、GitOps 控制器（Argo CD、Flux）、集中的日志和监控（见 §13）。
 
@@ -25,8 +27,11 @@ chess-coach，以后还有 homepage）。各项目自己的 SPEC 引用本文档
 | 云 | Oracle Cloud Ampere A1 虚拟机（2 OCPU、12 GB、arm64）上一个单节点 k3s 集群，所有项目都在里面 | 公开部署 |
 
 - **发行版和版本相同。** k3d 是在 Docker 里运行 k3s，所以三个环境运行的都是 k3s。k3s 的版本
-  在本仓库里统一固定（`K3S_VERSION`，撰写本文时为 `v1.36.x+k3s1` 的某个版本），本地、CI 和云上
-  都使用它。k3d 的版本也同样固定。
+  在本仓库里统一固定，本地、CI 和云上都使用它：`rancher/k3s:v1.36.6-k3s1`（写在
+  `k3d/cluster.yaml` 里；k3d 自带的默认版本更旧，所以必须明确固定）。
+- **k3d 版本：** v5.9.0，固定在本仓库的 CI 里。Windows 上用 `winget install k3d.k3d` 安装，并用
+  `k3d version` 确认；各项目的 Makefile 只通过平台的 `make up` 调用 `k3d`，k3d 还不在 `PATH`
+  上时传 `K3D=<路径>`。
 - k3s 自带 Traefik，所有环境都把它关闭（`--disable traefik`），因为平台使用 Envoy Gateway（§3）。
 - k3s 自带一个简单的负载均衡实现（ServiceLB）。它让 `type: LoadBalancer` 的 Service 在本地和
   虚拟机上以相同方式工作，所以网关不需要 NodePort 之类的变通做法。
@@ -35,17 +40,23 @@ chess-coach，以后还有 homepage）。各项目自己的 SPEC 引用本文档
 
 | 层 | 内容 | 由谁负责和部署 |
 |---|---|---|
-| 平台层 | Envoy Gateway（固定版本）、GatewayClass `envoy`、`gateway` 命名空间里唯一的 Gateway `public`、本地镜像仓库，以后还有 cert-manager 和 TLS 证书签发配置 | 本仓库，每个集群部署一次 |
-| 应用层 | 每个项目一个命名空间，以及它的 ResourceQuota 和 LimitRange、Deployment、StatefulSet、Job、ClusterIP Service、ConfigMap、Secret、PVC，和挂到 `public` Gateway 上的 HTTPRoute | 各项目，在各自的仓库里 |
+| 平台层 | Envoy Gateway（v1.10.0）、GatewayClass `envoy`、`gateway` 命名空间里唯一的 Gateway `public` 及其监听器和证书、本地镜像仓库、ConfigMap `gateway/platform-info`，以后还有 cert-manager 和 TLS 证书签发配置 | 本仓库，每个集群部署一次 |
+| 应用层 | 每个项目一个命名空间，以及它的 ResourceQuota 和 LimitRange、Deployment、StatefulSet、Job、CronJob、ClusterIP Service、ConfigMap、Secret、PVC、挂到 `public` Gateway 上的 HTTPRoute，以及作用在这些路由上的策略（§3.1） | 各项目，在各自的仓库里 |
 
 ### 3.1 应用层的规则
 
 应用层 **不能** 包含：
 
-- Gateway、GatewayClass、EnvoyProxy 或任何其他网关配置；
-- NodePort 或 LoadBalancer 类型的 Service，或主机端口；
+- Gateway、GatewayClass、EnvoyProxy、ClientTrafficPolicy、EnvoyPatchPolicy、
+  EnvoyExtensionPolicy，以及任何作用在 Gateway 或监听器上的策略；
+- NodePort 或 LoadBalancer 类型的 Service、主机端口或 `hostNetwork`；
 - 集群级资源（CRD、ClusterRole、PersistentVolume、除自己以外的命名空间）；
 - 自己命名空间以外的资源。
+
+应用层 **可以** 包含 Envoy Gateway 的 **路由策略**：`SecurityPolicy`（例如还没有账号功能的项目
+在前面加 basic auth 或 OIDC 登录）和 `BackendTrafficPolicy`（例如限流）。每个策略的 `targetRefs`
+只能指向同一个应用层里的 HTTPRoute。它们用到的 Secret（htpasswd 文件、OIDC 客户端凭据）放在
+项目自己的命名空间里。
 
 应用层 **必须**：
 
@@ -54,72 +65,139 @@ chess-coach，以后还有 homepage）。各项目自己的 SPEC 引用本文档
   `pod-security.kubernetes.io/enforce: restricted`；
 - 为该命名空间提供 ResourceQuota 和 LimitRange（§8）；
 - 只通过 HTTPRoute 对外提供访问：`parentRefs` 指向 `gateway` 命名空间里的 Gateway `public`，
-  并且一定要设置 `hostnames`（§4）。不允许匹配所有域名的路由。
+  并且一定要设置 `hostnames`（§4）。不允许匹配所有域名的路由。路由可以设置自己的 `timeouts`
+  （例如为了大文件下载）。
 
-这些规则由各项目自己的测试检查（渲染 overlay 后检查生成的对象），和 order-ops 现在检查自己
-manifests 的做法一样。
+**规则检查。** 本仓库提供 `tools/check_app_layer.py`：从标准输入读入渲染好的 manifests，报告
+所有违反本节和 §6 Pod 规则的地方：
+
+```bash
+kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_layer.py --namespace zonebreaker
+```
+
+它需要 Python 3.10+ 和 PyYAML（GitHub 的 Ubuntu runner 已预装）。每个项目在 CI 里，从按固定
+tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项目可以在此之上加自己的检查（配额是否
+放得下、探针路径、引擎内存）；order-ops 保留它用 pytest 写的同类检查。
 
 ### 3.2 Gateway
 
 - 只有一个 Gateway `public`，在 `gateway` 命名空间里。
 - 监听器只接受带有标签 `gateway-access: "true"` 的命名空间里的路由。
 - Envoy 的 Service 是 `type: LoadBalancer`（Envoy Gateway 的默认值）；ServiceLB 把它发布到节点
-  的 80 端口（云上还有 443）。
-- 本地和 CI：一个 HTTP 监听器，端口 80。
-- 云上：HTTP 和 HTTPS 两个监听器；HTTP 重定向到 HTTPS；证书由 cert-manager 从 Let's Encrypt
-  申请。**待定：** 监听器和证书的具体配置，在云上阶段决定。
+  的 80 和 443 端口。
+- **监听器：**
+
+  | 环境 | 监听器 |
+  |---|---|
+  | 本地和 CI | `http`，端口 80，发布在 `127.0.0.1:8088` |
+  | 本地，打开局域网模式（§4.1） | 另加 `lan`，HTTPS，端口 443，域名 `*.<局域网域名>`，发布在 `0.0.0.0:8443` |
+  | 云上 | HTTP 和 HTTPS；HTTP 重定向到 HTTPS；证书由 cert-manager 从 Let's Encrypt 申请。**待定：** 监听器和证书的具体配置，在云上阶段决定 |
+
+- **网关原样转发流量。** 不添加响应头（特别是不加 COOP/COEP，zonebreaker 的单线程网页导出不
+  需要），不缓存，不改写 `Content-Type`，不压缩，所有请求方法和请求体都原样转发（chess-coach
+  的 Apple 登录回调是跨站表单 POST）。响应头由项目自己在响应里设置。如果要给所有项目统一加某个
+  头，先在这里记录决定。
+- **超时和大小：** 几十 MB 的静态下载（zonebreaker 的 `.wasm` 和 `.pck`）必须能在手机的慢速网络
+  上下载完。第 3 阶段用一个大文件经过网关来验证；如果 Envoy Gateway 默认的路由超时会把它截断，
+  由项目在自己的 HTTPRoute 上调大超时。
 
 ## 4. 域名和端口
 
-| 项目 | 本地 | 云上 |
-|---|---|---|
-| homepage | `localhost` | `<域名>` |
-| order-ops | `order-ops.localhost` | `order-ops.<域名>` |
-| zonebreaker | `zonebreaker.localhost` | `zonebreaker.<域名>` |
-| chess-coach | `chess.localhost` | `chess.<域名>` |
+| 项目 | 本地 | 本地，局域网模式 | 云上 |
+|---|---|---|---|
+| homepage | `localhost` | `home.<局域网域名>` | `<域名>` |
+| order-ops | `order-ops.localhost` | （不需要） | `order-ops.<域名>` |
+| zonebreaker | `zonebreaker.localhost` | `zonebreaker.<局域网域名>` | `zonebreaker.<域名>` |
+| chess-coach | `chess.localhost` | `chess.<局域网域名>` | `chess.<域名>` |
 
-- 本地集群的入口是 `http://<域名>:8088`。8088 端口由 k3d 发布（`8088:80@loadbalancer`）；它是
-  一个配置项（`HOST_HTTP_PORT`），因为 8080 经常被占用。
+- 本地集群的入口是 `http://<域名>:8088`。8088 端口由 k3d 发布（`127.0.0.1:8088:80@loadbalancer`，
+  只有本机能访问）；它是一个配置项（`HOST_HTTP_PORT`），因为 8080 经常被占用。
+- 浏览器把 `http://*.localhost` 视为安全上下文，所以需要安全上下文的功能（service worker、
+  Godot 网页加载器、全屏）在开发者电脑上不用 HTTPS 也能用。
 - 域名是各项目 overlay 的配置项；base 里从不写死域名。
 - **Windows 上的域名解析。** 浏览器和 curl 会把 `*.localhost` 解析到 127.0.0.1，但 Windows 系统
   的解析器不会：Python（httpx、requests）和其他使用系统解析器的程序会报错 "getaddrinfo failed"。
   这类客户端需要在 hosts 文件（`C:\Windows\System32\drivers\etc\hosts`，需要管理员权限）里为每个
   域名加一行，例如 `127.0.0.1 order-ops.localhost`。本仓库的 `make hosts` 会打印需要添加的行，
-  但不会修改文件。测试和 CI 改用 `curl --resolve` 或 `Host` 请求头。
+  但不会修改文件。只用浏览器访问的项目（zonebreaker）不需要加。测试和 CI 改用
+  `curl --resolve` 或 `Host` 请求头。
+
+### 4.1 局域网模式：在手机上测试
+
+手机访问不到 `127.0.0.1`，而 `http://<局域网 IP>` 又不是安全上下文，所以需要安全上下文的网页
+应用（zonebreaker 的游戏、PWA）在手机上起不来。局域网模式为本地网络加一个 HTTPS 入口，默认关闭：
+
+- `make lan`（检测到的地址不对时传 `LAN_IP=<地址>`）：
+  - 在 k3d 的负载均衡器上发布 `0.0.0.0:8443 → 443`（`LAN_HTTPS_PORT`）；
+  - 局域网域名设为 `<IP，点换成横线>.sslip.io`，例如 `192-168-0-17.sslip.io`。公共 DNS（sslip.io）
+    会把 `zonebreaker.192-168-0-17.sslip.io` 解析成 `192.168.0.17`，所以按域名路由照样成立；
+  - 用 [mkcert](https://github.com/FiloSottile/mkcert) 生成通配证书 `*.<局域网域名>`，存为 Secret
+    `gateway/lan-tls`；手机装一次 mkcert 的根证书之后就信任它（自签名证书不够用：证书报错时，
+    浏览器不会注册 service worker）；
+  - 加上 `lan` 监听器（§3.2），并把 `lanDomain` 写入 ConfigMap `gateway/platform-info`。
+- `make lan-off` 删除这个监听器、Secret 和 `lanDomain`。
+- **项目自己选择是否加入。** 想在手机上访问的项目，在它的 `make deploy` 里读取
+  `gateway/platform-info` 的 `lanDomain`，有值时把 `<名字>.<lanDomain>` 加到自己 HTTPRoute 的
+  `hostnames` 里。不加入的项目从局域网访问不到。
+- 地址就是 `https://zonebreaker.192-168-0-17.sslip.io:8443`。电脑的 IP 变了以后，重新执行
+  `make lan`，并重新部署加入的项目（在路由器上做 DHCP 地址保留可以避免这种情况）。
+- **限制：** 只在可信的网络上使用局域网模式（Windows 会询问防火墙规则，只允许专用网络）。有些
+  路由器会拦截指向私有地址的公共 DNS 结果（"DNS 重绑定保护"），这时手机需要换一个 DNS 服务器，
+  或者在路由器上加例外。
 
 ## 5. 镜像
 
 - 每个镜像都构建 `linux/amd64` 和 `linux/arm64` 两种（`docker buildx`），因为云上节点是 arm64，
   而开发者电脑大多是 amd64。
 - Tag：git 短 SHA；工作区有未提交的修改时，加上 `-dirty-<时间戳>`。部署的 manifests 里从不使用
-  `latest`，也不使用 `local`、`dev` 这类固定 tag：tag 不变就不会触发滚动更新。
+  `latest`，也不使用 `local`、`dev` 这类固定 tag：tag 不变就不会触发滚动更新。（项目可以在
+  overlay 里保留一个占位 tag，由 `make deploy` 在部署前替换掉，order-ops 就是这样做的。）每个
+  项目都是 git 仓库。
 - 镜像仓库：
 
   | 环境 | 镜像仓库 | 集群怎么获取镜像 |
   |---|---|---|
-  | 本地 | 本仓库创建的 k3d 镜像仓库 | `docker push`，然后由集群拉取，和云上一样 |
-  | CI | CI 集群的 k3d 镜像仓库，或 `k3d image import` | 两种都可以；CI 集群是临时的 |
-  | 云 | GHCR（`ghcr.io/<owner>/<project>`） | 拉取；如果镜像包是私有的，使用镜像拉取凭证（image pull secret） |
+  | 本地 | `localhost:5005`（镜像仓库容器 `apps-registry`，由 `make up` 创建） | `docker push localhost:5005/<镜像>:<tag>`；节点通过镜像仓库的 mirror 配置拉取同一个地址 |
+  | CI | 同上，在 `make up` 创建的 CI 集群里 | 和本地一样 |
+  | 云 | GHCR（`ghcr.io/<owner>/<镜像>`） | 镜像包公开时直接拉取；私有时使用镜像拉取凭证（image pull secret） |
 
-  manifests 里的镜像地址是 `${REGISTRY}/<project>:<tag>`，由 overlay 或部署命令填入。本地镜像
-  仓库的具体名称和端口在本仓库的第 1 阶段确定；如果镜像仓库出问题，退回使用 `k3d image import`。
-- 运行规则（和 order-ops 一样）：精简基础镜像、非 root 用户、只读根文件系统、去掉所有
-  capabilities、`seccompProfile: RuntimeDefault`、`automountServiceAccountToken: false`，镜像里
-  不放任何密钥。
+  manifests 里的镜像地址是 `${REGISTRY}/<镜像>:<tag>`，由 overlay 或部署命令填入。如果镜像仓库
+  出问题，退回使用 `k3d image import`。
+- 项目的构建可能需要在 `docker build` 之前先做一些步骤（zonebreaker 用 Godot 导出游戏，
+  chess-coach 构建前端）；这些步骤放在它自己的 `make image` 里。
+- 运行规则：精简基础镜像、非 root 用户、只读根文件系统（需要写的路径用 `emptyDir` 卷）、去掉
+  所有 capabilities、`seccompProfile: RuntimeDefault`，镜像里不放任何密钥。
 
 ## 6. 工作负载标准
 
-- **探针：** liveness 只检查进程本身；readiness 还检查必需的依赖（例如数据库）。依赖故障应该让
-  Pod 变成未就绪，而不是让它重启。
-- **资源：** 每个容器都设置 CPU 和内存的 requests 与 limits。
-- **滚动更新：** Deployment 使用 `maxUnavailable: 0`、`maxSurge: 1`，以及一个短暂的 `preStop`
-  等待。
-- **数据库迁移和一次性任务：** 用 Job，而不是应用的 init container。
-- **状态：** 每个项目把自己的数据库放在自己的命名空间里（例如一个带 PVC 的 PostgreSQL
-  StatefulSet）。删除命名空间就会删除该项目的数据。共用的数据库服务器是以后的选项（§13），
-  不是默认做法。
+- **Pod 设置：** 每个 Pod（包括 Job）都设置 `automountServiceAccountToken: false` 和
+  `enableServiceLinks: false`。Service links 会为每个 Service 注入环境变量，名为 `chess-coach`
+  的 Service 会产生 `CHESS_COACH_PORT=tcp://…`，和以 `CHESS_COACH_` 开头的配置项冲突，曾导致
+  Pod 启动崩溃。
+- **探针：** liveness 只检查进程本身；readiness 还检查必需的依赖（例如数据库，或者打包进镜像的
+  引擎能否启动）。依赖故障应该让 Pod 变成未就绪，而不是让它重启。
+- **资源：** 每个容器（包括 init container 和 Job）都设置 CPU 和内存的 requests 与 limits。
+- **发布方式：**
+  - 默认：`strategy: RollingUpdate`，`maxUnavailable: 0`、`maxSurge: 1`，加一个短暂的 `preStop`
+    等待，发布时不中断服务。
+  - 例外：项目的 SPEC 写明 **单写者理由**（例如一个卷上的 SQLite，或者两个 Pod 会重复执行的
+    后台任务），并接受发布时短暂中断服务时，可以用 `strategy: Recreate`。项目的 SPEC 还要写明
+    满足什么条件后改回滚动更新（chess-coach：换成 PostgreSQL，并在数据库里认领复盘任务）。
+- **数据库迁移和一次性任务：** 用 Job，而不是应用的 init container，由 `make deploy` 在新版本
+  接收流量之前运行：
+  - 滚动更新时：先部署除 Deployment 以外的所有资源，等 Job 运行完成，再部署 Deployment。迁移
+    失败时旧 Pod 继续服务；迁移必须兼容旧代码（先加，后删）；
+  - `Recreate` 时：先把 Deployment 缩到 0，运行 Job，再部署 Deployment。没有旧代码运行在新的
+    数据库结构上，所以迁移不需要兼容旧代码。
+- **状态：** 每个项目把自己的数据库放在自己的命名空间里。删除命名空间就会删除该项目的数据。
+  共用的数据库服务器是以后的选项（§13），不是默认做法。
+- **PostgreSQL：** 各项目从本仓库复制 `templates/postgres.yaml`（StatefulSet、headless Service、
+  PVC、`pg_isready` 探针、restricted 安全设置、数据放在卷的子目录里），放进自己的 base。用复制
+  而不是远程 Kustomize base，是为了让项目的 manifests 不联网也能渲染，并且各项目按自己的节奏
+  升级。模板为所有项目固定大版本（`postgres:16`）；大版本升级先在这里做，再到各项目里通过导出和
+  导入完成。备份用的 CronJob 模板在云上阶段提供。
 - **密钥：** 每个项目一个名为 `<project>-secrets` 的 Secret。它的键名写在项目的 SPEC 里，在所有
-  环境中都相同；只有来源不同（§7）。
+  环境中都相同；只有来源不同（§7）。可以有可选的键（缺少时应用不启用对应功能）。
 
 ## 7. 项目仓库的目录结构
 
@@ -132,7 +210,7 @@ deploy/
       cloud/           域名 *.<域名>、GHCR、适合虚拟机的副本数和资源大小
 ```
 
-- CI 使用 `local` overlay，配合 CI 的镜像仓库；除非确有需要，不单独建 overlay。
+- CI 使用 `local` overlay；除非确有需要，不单独建 overlay。
 - 本地的 Secret 来自 git 忽略的 `secret.env`，通过 Kustomize 的 `secretGenerator` 生成。
   **待定：** 云上 Secret 的来源（用脚本从密码管理器创建、Sealed Secrets，或 SOPS），在云上阶段
   决定。
@@ -141,23 +219,26 @@ deploy/
 
 | 命令 | 作用 |
 |---|---|
-| `make image` | 为当前机器构建镜像，tag 按 §5 |
+| `make image` | 为当前机器构建镜像（包括构建前的步骤），tag 按 §5 |
 | `make image-multiarch` | 构建 amd64 和 arm64，并推送到 `REGISTRY` |
-| `make deploy` | 构建、推送到本地镜像仓库、用新 tag 部署 `local` overlay、运行数据库迁移、等待滚动更新完成 |
+| `make deploy` | 构建、推送到 `REGISTRY`、运行数据库迁移（§6）、用新 tag 部署 overlay、等待发布完成；项目加入了局域网模式时加上局域网域名（§4.1） |
 | `make undeploy` | 删除项目的命名空间（项目的数据也随之删除） |
 | `make status` | 项目命名空间里的 Pod、路由和最近的事件 |
 
-变量及默认值：`CONTEXT`（`k3d-apps`）、`REGISTRY`、`OVERLAY`（`local`）。项目可以增加自己的
-命令（例如 `make seed`）。
+变量及默认值：`CONTEXT`（`k3d-apps`）、`REGISTRY`（`localhost:5005`）、`OVERLAY`（`local`）。
+项目可以增加自己的命令（例如 `make deploy-seed`）。
 
 ### 7.2 本仓库的 make 命令
 
 | 命令 | 作用 |
 |---|---|
-| `make up` | 用固定版本的 k3s 创建 k3d 集群 `apps`，以及镜像仓库和 8088 端口，然后安装平台层；已经存在的部分不重复创建 |
+| `make up` | 用固定版本的 k3s 创建 k3d 集群 `apps`，以及镜像仓库和 8088 端口，然后安装平台层；已经存在的部分保留 |
 | `make down` | 删除集群和镜像仓库 |
 | `make status` | 节点、网关、所有路由、各命名空间的配额 |
 | `make hosts` | 打印本地域名需要加到 hosts 文件里的行（§4） |
+| `make test` | 渲染平台层的 overlay，运行规则检查工具自己的测试 |
+| `make verify` | 通过镜像仓库和网关部署一个检查用的应用，检查 200 和 404，然后删除它 |
+| `make lan` / `make lan-off` | 打开或关闭局域网模式（§4.1） |
 
 ## 8. 资源预算
 
@@ -170,31 +251,38 @@ deploy/
 | chess-coach | 600m | 1Gi | 2000m | 3Gi |
 | zonebreaker | 100m | 128Mi | 500m | 512Mi |
 | homepage | 50m | 64Mi | 250m | 256Mi |
+| **合计** | 约 1.75 | 约 4.6 Gi | | |
 
-- 每个项目按发布时最紧张的时刻来设定配额，而不是按平时：滚动更新时多出来的那个 Pod
-  （`maxSurge`），加上正在终止、仍然占用配额的旧 Pod，再加上同时运行的 Job。否则新 Pod 会因为
-  "exceeded quota" 被拒绝。先让迁移 Job 跑完、再修改 Deployment，可以把 Job 和滚动更新错开
-  （order-ops 就是这样做的）。每个项目的 SPEC 写明自己的计算过程，上表以它为准（order-ops 见其
-  SPEC §14.3）。
-- requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核）。limits 可以超过，这叫超额
-  分配（overcommit），对访问量小的个人项目可以接受。
-- chess-coach 是 CPU 密集型的（引擎分析），必须自己限制并发数，避免让其他项目得不到 CPU；它的
-  配额规定了上限。
+- 每个项目按发布时最紧张的时刻来设定配额，而不是按平时。这个时刻要算上：
+  - 滚动更新时：多出来的那个 Pod（`maxSurge`），**以及** 正在终止、仍然占用配额的旧 Pod；
+  - 同时运行的 Job。先运行迁移 Job、再滚动更新（§6），可以把两者错开；
+  - `Recreate` 时：一个应用 Pod，或者应用缩到 0 时运行的 Job。
+
+  否则新 Pod 会因为 "exceeded quota" 被拒绝。每个项目的 SPEC 写明自己的计算过程，并由测试检查；
+  上表以它们为准（order-ops 见其 SPEC §14.3；chess-coach 见其平台需求 §3.2；zonebreaker：滚动
+  更新时 3 个 Pod，每个 limits 150m / 128Mi）。
+- requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核，目前约 1.75）。limits 可以
+  超过，这叫超额分配（overcommit），对访问量小的个人项目可以接受。
+- chess-coach 是 CPU 密集型的（引擎分析），自己限制并发数（引擎池大小，每个引擎一个线程），
+  避免让其他项目得不到 CPU；它的配额规定了上限。
 - 本地使用相同的配额，所以超出预算的项目会先在本地失败。
 
 ## 9. CI
 
 每个项目的流水线包括：
 
-1. **test**：lint 和测试，包括在渲染后的 overlay 上检查 §3.1 的规则。
-2. **deploy-smoke**：用固定版本的 k3s 建一个临时 k3d 集群，从本仓库按固定的 tag 安装平台层，部署
-   该项目，然后用 `curl --resolve <域名>:<端口>:127.0.0.1`（§4）通过网关发送请求。测试用到的
-   密钥写入文件和被屏蔽的变量，从不出现在日志里。
+1. **test**：lint 和测试，并对每个渲染后的 overlay 运行 `tools/check_app_layer.py`（§3.1）。
+2. **deploy-smoke**：按固定的 tag（`PLATFORM_REF`）检出本仓库，用它的 `make up` 建一个使用固定
+   k3s 版本的临时集群，用项目自己的 `make deploy` 部署，然后用
+   `curl --resolve <域名>:8088:127.0.0.1`（§4）通过网关发送请求。测试用到的密钥写入文件和被
+   屏蔽的变量，从不出现在日志里。
 3. **arm64**：在 GitHub 托管的 arm64 runner（`ubuntu-24.04-arm`，从 2026 年 1 月起私有仓库也
-   可以使用，计入套餐的免费分钟数）上构建 arm64 镜像，并启动容器一次。在 arm64 上跑完整的
-   deploy-smoke 是可选的。
+   可以使用，计入套餐的免费分钟数）上构建 arm64 镜像，并启动容器一次。有架构相关代码的项目再加
+   一项能证明它正常工作的检查（chess-coach：用固定参数运行 `stockfish bench`，节点数必须和 amd64
+   版本相同）。在 arm64 上跑完整的 deploy-smoke 是可选的。
 
-本仓库应该公开（里面没有任何密钥），这样各项目的流水线不需要 token 就能按 tag 检出它。
+本仓库公开（里面没有任何密钥），这样各项目的流水线不需要 token 就能按 tag 检出它。tag 格式为
+`v<主版本>.<次版本>.<修订号>`；平台在 1.0 之前，会让项目部署失败的修改要升次版本号。
 
 ## 10. 云
 
@@ -204,6 +292,10 @@ deploy/
   443，22 只对所有者的地址开放。Kubernetes API（6443）不对外开放；通过 SSH 隧道访问，在开发者
   的 kubeconfig 里作为 context `oci`。
 - 各项目用相同的命令部署，加上 `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`。
+- 需要知道自己公开地址的应用（登录回调），从 cloud overlay 里获得，例如 `https://chess.<域名>`。
+  OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
+- 没有自己账号功能的项目，在路由上没有 `SecurityPolicy`（basic auth 或 OIDC，§3.1）之前不能
+  公开。
 - **待定：** 域名、TLS 配置（§3.2）、云上的 Secret（§7）、数据库备份（例如每晚用一个 CronJob 执行
   `pg_dump`，存到 Object Storage），以及是否在虚拟机前面加一个 Oracle Network Load Balancer。
 
@@ -212,44 +304,51 @@ deploy/
 每个项目的通用检查清单：
 
 - [ ] 从 manifests 里移除网关相关的部分（Gateway、GatewayClass、EnvoyProxy、NodePort 和
-      LoadBalancer 类型的 Service）。
+      LoadBalancer 类型的 Service、主机端口、项目自带的 TLS 端口和证书）。
 - [ ] 加上命名空间标签、ResourceQuota 和 LimitRange（§3.1、§8）。
 - [ ] 加上挂到 `gateway/public` 并设置了域名的 HTTPRoute（§4）。
+- [ ] §6 的 Pod 设置，包括 `enableServiceLinks: false`。
 - [ ] 把 overlay 改名为 `local`，并加一个空壳的 `cloud` overlay。
 - [ ] 镜像 tag 按 §5，通过本地镜像仓库部署。
 - [ ] 提供 §7.1 的 make 命令。
-- [ ] 更新测试以检查 §3.1，按 §9 更新 CI，更新 README。
+- [ ] 在 CI 里运行 `tools/check_app_layer.py`，按 §9 更新 CI，更新 README。
 - [ ] 删除原来每个项目单独的 kind 集群。
 
 各项目的说明：
 
-- **order-ops**：现在它的 base 里有 GatewayClass、Gateway 和 HTTPRoute，kind overlay 里有一个
-  NodePort 30080 的 EnvoyProxy；`make kind-*` 命令会创建一个 kind 集群。MCP 服务器在主机上运行，
-  用 httpx 调用 API，所以需要在 hosts 文件里加上 `order-ops.localhost`（§4）。它的 SPEC §14 和
-  部署测试要相应修改。
-- **zonebreaker**：现在在自己的 kind 集群里用 NodePort 30090 的 Service，镜像 tag 是 `local`。
-  需要改成 ClusterIP Service，加上 HTTPRoute，tag 要每次不同，并加上配额。
-- **chess-coach**：它的 kind overlay 照搬了 order-ops 的网关写法；在第一次部署之前改用本结构。
-  它的 SPEC §12 引用本文档。
+- **order-ops**（已在它的第 9 阶段完成）：只含应用层；迁移在滚动更新之前运行；主机上的 MCP
+  服务器需要在 hosts 文件里加 `order-ops.localhost`（§4）。不需要局域网访问。
+- **zonebreaker**：静态 nginx（`nginx-unprivileged`），没有数据库、Job 和 Secret。现在在自己的
+  kind 集群里用 NodePort 30090 的 Service，并在 8443 上自带 HTTPS，镜像 tag 是 `local`。需要改成
+  ClusterIP Service，加上 HTTPRoute，tag 每次不同，每个 Pod 的 CPU limit 为 150m，并用局域网模式
+  （§4.1）在手机上测试，替代它自己的 8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。
+- **chess-coach**：一个 FastAPI 进程加一个 Stockfish 进程池。在换成 PostgreSQL 并在数据库里认领
+  复盘任务之前，使用 `Recreate`（§6）；复制 PostgreSQL 模板；把 SQLite 数据导入一次。迁移时删除
+  它的 kind 集群 `chess-coach` 和 `deploy/platform/kind/`。公开部署之前通过 `SecurityPolicy` 加
+  basic auth 或 OIDC。
 - **homepage**：一开始就使用本结构。
 
-端口：现有的两个 kind 集群发布了 8088 和 8090。在执行 `make up` 之前先删除它们，因为共用集群
-要使用 8088。
+端口：剩下的 kind 集群发布了 8089（chess-coach）、8090 和 8443（zonebreaker）。执行 `make lan`
+之前，必须先释放 zonebreaker 的 8443。
 
 ## 12. 本仓库的开发阶段
 
-1. **本地平台**：使用固定 k3s 版本和镜像仓库的 k3d 集群、Envoy Gateway、Gateway `public`、
-   `make up/down/status/hosts`、一个用来证明网关可用的小测试路由，以及在临时集群里运行
-   `make up` 的 CI。
-2. **迁移第一个项目**：把 order-ops 改成新结构，并根据这个过程中的经验调整约定。
-3. **迁移其余项目**：zonebreaker、chess-coach，然后是 homepage。
-4. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret、备份，以及
+1. **本地平台**（已完成）：使用固定 k3s 版本和镜像仓库的 k3d 集群、Envoy Gateway、Gateway
+   `public`、`make up/down/status/hosts/test/verify`，以及在临时集群里运行 `make up` 的 CI。
+2. **迁移第一个项目**：order-ops 改成新结构（已完成），规则里加入 `enableServiceLinks` 和路由
+   策略，`tools/check_app_layer.py` 及其测试，第一个 tag `v0.1.0`。
+3. **局域网模式**：`make lan` / `make lan-off`、`gateway/platform-info`、mkcert 证书、§3.2 的
+   大文件下载检查，以及在 Android 和 iOS 上安装根证书的说明。
+4. **迁移其余项目**：zonebreaker（手机测试需要第 3 阶段）、chess-coach，然后是 homepage。
+5. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret、备份，以及
    第一次公开部署。
 
 ## 13. 以后
 
 共用的 PostgreSQL 服务器，每个项目一个数据库；集中的日志和监控（例如 Loki 和 Prometheus）；
-云上集群使用 GitOps（Argo CD 或 Flux）；命名空间之间的 NetworkPolicy。
+云上集群使用 GitOps（Argo CD 或 Flux）；命名空间之间的 NetworkPolicy，默认拒绝出站流量，每个
+项目的允许列表写在各自的 SPEC 里（chess-coach：它的 LLM 服务商、Google 和 Apple 的登录接口、
+DNS）。
 
 ## 14. 待定问题
 
@@ -258,4 +357,3 @@ deploy/
 3. 云上的 TLS 监听器和证书配置。
 4. 数据库备份，以及备份存在哪里。
 5. 是否在虚拟机前面加一个 Network Load Balancer。
-6. 本地镜像仓库的具体名称和端口（在第 1 阶段决定）。

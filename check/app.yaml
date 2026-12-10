@@ -51,6 +51,7 @@ spec:
         app: web
     spec:
       automountServiceAccountToken: false
+      enableServiceLinks: false  # no injected *_PORT variables (platform SPEC §6)
       securityContext:
         runAsNonRoot: true
         runAsUser: 101

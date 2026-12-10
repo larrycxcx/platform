@@ -1,9 +1,12 @@
 # Platform: shared deployment conventions (draft)
 
-Status: draft for review. This document is shared by every project that runs on the platform
-(today: order-ops, zonebreaker, chess-coach; later: homepage). Each project's own SPEC refers to
-it instead of repeating it. Changes are made here, in the `platform` repository, and then rolled
-out to the projects. Sections marked **Open** need a decision before the phase that uses them.
+Status: draft, revision 2 (2026-12-10). Revision 2 takes in the requirements written by
+chess-coach (`docs/platform-requirements.md`) and zonebreaker (`deploy/zonebreaker-platform-spec.md`)
+and what the order-ops migration taught. This document is shared by every project that runs on the
+platform (today: order-ops, zonebreaker, chess-coach; later: homepage). Each project's own SPEC
+refers to it instead of repeating it. Changes are made here, in the `platform` repository, and then
+rolled out to the projects. Sections marked **Open** need a decision before the phase that uses
+them.
 
 ## 1. Goals
 
@@ -13,7 +16,7 @@ out to the projects. Sections marked **Open** need a decision before the phase t
 - **Projects are independent tenants.** Each project owns one namespace and can be deployed,
   updated or deleted without touching the others.
 - **One owner for shared pieces.** The gateway, its controller and other cluster-wide components
-  are defined once, here.
+  are defined once, here. So are the checks that keep application layers inside their limits.
 
 Non-goals for now: multi-node clusters, service mesh, GitOps controllers (Argo CD, Flux),
 centralized logging and metrics (noted in §13).
@@ -27,8 +30,12 @@ centralized logging and metrics (noted in §13).
 | Cloud | One single-node k3s cluster on an Oracle Cloud Ampere A1 VM (2 OCPU, 12 GB, arm64), all projects in it | Public deployment |
 
 - **Same distribution and version.** k3d runs k3s inside Docker, so all three environments run
-  k3s. The k3s version is pinned once in this repository (`K3S_VERSION`, a `v1.36.x+k3s1` release
-  at the time of writing) and used for local, CI and cloud. The k3d version is pinned the same way.
+  k3s. The k3s version is pinned once in this repository and used for local, CI and cloud:
+  `rancher/k3s:v1.36.6-k3s1` (in `k3d/cluster.yaml`; k3d's own default is older, so the pin
+  matters).
+- **k3d version:** v5.9.0, pinned in this repository's CI. On Windows install it with
+  `winget install k3d.k3d` and check `k3d version`; project Makefiles call `k3d` only through the
+  platform's `make up`, with `K3D=<path>` when it is not on the `PATH` yet.
 - k3s comes with Traefik; it is disabled everywhere (`--disable traefik`) because the platform
   uses Envoy Gateway (§3).
 - k3s includes a simple load balancer (ServiceLB). It lets a `type: LoadBalancer` Service work the
@@ -38,17 +45,24 @@ centralized logging and metrics (noted in §13).
 
 | Layer | Contents | Owned and deployed by |
 |---|---|---|
-| Platform | Envoy Gateway (pinned version), GatewayClass `envoy`, the one Gateway `public` in namespace `gateway`, the local image registry, later cert-manager and the TLS issuer | This repository, once per cluster |
-| Application | One namespace per project with its ResourceQuota and LimitRange, Deployments, StatefulSets, Jobs, ClusterIP Services, ConfigMaps, Secrets, PVCs, and HTTPRoutes attached to the `public` Gateway | Each project, in its own repository |
+| Platform | Envoy Gateway (v1.10.0), GatewayClass `envoy`, the one Gateway `public` in namespace `gateway` with its listeners and certificates, the local image registry, the ConfigMap `gateway/platform-info`, later cert-manager and the TLS issuer | This repository, once per cluster |
+| Application | One namespace per project with its ResourceQuota and LimitRange, Deployments, StatefulSets, Jobs, CronJobs, ClusterIP Services, ConfigMaps, Secrets, PVCs, HTTPRoutes attached to the `public` Gateway, and policies on those routes (§3.1) | Each project, in its own repository |
 
 ### 3.1 Rules for application layers
 
 An application layer **must not** contain:
 
-- Gateway, GatewayClass, EnvoyProxy, or any other gateway configuration;
-- Services of type NodePort or LoadBalancer, or host ports;
+- Gateway, GatewayClass, EnvoyProxy, ClientTrafficPolicy, EnvoyPatchPolicy,
+  EnvoyExtensionPolicy, or any policy that targets a Gateway or a listener;
+- Services of type NodePort or LoadBalancer, host ports or `hostNetwork`;
 - cluster-scoped resources (CRDs, ClusterRoles, PersistentVolumes, namespaces other than its own);
 - resources outside its own namespace.
+
+An application layer **may** contain Envoy Gateway **route policies**: `SecurityPolicy` (for
+example basic auth or OIDC in front of a project that has no accounts yet) and
+`BackendTrafficPolicy` (for example rate limits). Each must target, through `targetRefs`, only
+HTTPRoutes of the same application layer. Secrets they use (an htpasswd file, OIDC client
+credentials) live in the project's namespace.
 
 An application layer **must**:
 
@@ -58,38 +72,94 @@ An application layer **must**:
 - include a ResourceQuota and a LimitRange for that namespace (§8);
 - expose traffic only through HTTPRoutes whose `parentRefs` point to Gateway `public` in
   namespace `gateway`, and that always set `hostnames` (§4). No route may match all hostnames.
+  A route may set its own `timeouts` (for example for large downloads).
 
-These rules are checked by each project's tests (rendering the overlays and inspecting the
-objects), as order-ops already does for its manifests.
+**Checking the rules.** This repository provides `tools/check_app_layer.py`, which reads rendered
+manifests on standard input and reports every violation of this section and of the pod rules of
+§6:
+
+```bash
+kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_layer.py --namespace zonebreaker
+```
+
+It needs Python 3.10+ and PyYAML (preinstalled on GitHub's Ubuntu runners). Every project runs it
+on each of its overlays in CI, from a checkout of this repository at the pinned tag (§9). Projects
+add their own checks on top (quota fit, probe paths, engine memory); order-ops keeps its pytest
+versions of the same rules.
 
 ### 3.2 The Gateway
 
 - One Gateway, `public`, in namespace `gateway`.
 - Listeners accept routes only from namespaces labelled `gateway-access: "true"`.
 - The Envoy Service is `type: LoadBalancer` (Envoy Gateway's default); ServiceLB publishes it on
-  the node's ports 80 (and 443 in the cloud).
-- Locally and in CI: one HTTP listener on port 80.
-- Cloud: HTTP and HTTPS listeners; HTTP redirects to HTTPS; certificates from Let's Encrypt via
-  cert-manager. **Open:** exact listener and certificate layout, decided in the cloud phase.
+  the node's ports 80 and 443.
+- **Listeners:**
+
+  | Environment | Listeners |
+  |---|---|
+  | Local and CI | `http`, port 80, published on `127.0.0.1:8088` |
+  | Local, LAN mode on (§4.1) | also `lan`, HTTPS, port 443, hostname `*.<lan-domain>`, published on `0.0.0.0:8443` |
+  | Cloud | HTTP and HTTPS; HTTP redirects to HTTPS; certificates from Let's Encrypt via cert-manager. **Open:** exact listener and certificate layout, decided in the cloud phase |
+
+- **The gateway passes traffic through unchanged.** It adds no response headers (in particular no
+  COOP/COEP, which zonebreaker's single-threaded web export does not need), does not cache, does
+  not rewrite `Content-Type` or compress, and passes every method and body as sent (chess-coach's
+  Apple sign-in callback is a cross-site form POST). Projects set their own headers in their
+  responses. A header for every project would be a decision recorded here first.
+- **Timeouts and sizes:** static downloads of tens of MB (zonebreaker's `.wasm` and `.pck`) must
+  complete on a slow phone connection. Phase 3 verifies this with a large file through the
+  gateway; if Envoy Gateway's default route timeout would cut it, the project raises the timeout on
+  its own HTTPRoute.
 
 ## 4. Hostnames and ports
 
-| Project | Local | Cloud |
-|---|---|---|
-| homepage | `localhost` | `<domain>` |
-| order-ops | `order-ops.localhost` | `order-ops.<domain>` |
-| zonebreaker | `zonebreaker.localhost` | `zonebreaker.<domain>` |
-| chess-coach | `chess.localhost` | `chess.<domain>` |
+| Project | Local | Local, LAN mode | Cloud |
+|---|---|---|---|
+| homepage | `localhost` | `home.<lan-domain>` | `<domain>` |
+| order-ops | `order-ops.localhost` | (not needed) | `order-ops.<domain>` |
+| zonebreaker | `zonebreaker.localhost` | `zonebreaker.<lan-domain>` | `zonebreaker.<domain>` |
+| chess-coach | `chess.localhost` | `chess.<lan-domain>` | `chess.<domain>` |
 
 - Locally the cluster entry is `http://<host>:8088`. Port 8088 is published by k3d
-  (`8088:80@loadbalancer`); it is a setting (`HOST_HTTP_PORT`) because 8080 is often taken.
+  (`127.0.0.1:8088:80@loadbalancer`, reachable only from this machine); it is a setting
+  (`HOST_HTTP_PORT`) because 8080 is often taken.
+- `http://*.localhost` is a secure context in browsers, so features that need one (service
+  workers, the Godot web loader, fullscreen) work on the developer's machine without HTTPS.
 - Hostnames are a setting of each project's overlay; the base never hard-codes a domain.
 - **Name resolution on Windows.** Browsers and curl resolve `*.localhost` to 127.0.0.1, but the
   Windows resolver does not: Python (httpx, requests) and other programs that use it fail with
   "getaddrinfo failed". Such clients need one line per hostname in the hosts file
   (`C:\Windows\System32\drivers\etc\hosts`, admin rights), for example
   `127.0.0.1 order-ops.localhost`. `make hosts` in this repository prints the lines to add; it
-  does not edit the file. Tests and CI use `curl --resolve` or a `Host` header instead.
+  does not edit the file. Browser-only projects (zonebreaker) need no line. Tests and CI use
+  `curl --resolve` or a `Host` header instead.
+
+### 4.1 LAN mode: testing on a phone
+
+Phones cannot reach `127.0.0.1`, and `http://<LAN IP>` is not a secure context, so web apps that
+need one (zonebreaker's game, PWAs) do not start there. LAN mode adds an HTTPS entry for the local
+network, off by default:
+
+- `make lan` (with `LAN_IP=<address>` if the detected one is wrong):
+  - publishes `0.0.0.0:8443 → 443` on k3d's load balancer (`LAN_HTTPS_PORT`);
+  - sets the LAN domain to `<ip with dashes>.sslip.io`, for example `192-168-0-17.sslip.io`. Public
+    DNS (sslip.io) resolves `zonebreaker.192-168-0-17.sslip.io` to `192.168.0.17`, so routing by
+    hostname still works;
+  - creates a wildcard certificate `*.<lan-domain>` with [mkcert](https://github.com/FiloSottile/mkcert)
+    as Secret `gateway/lan-tls`; the phone trusts it after installing mkcert's root CA once
+    (a self-signed certificate is not enough: browsers do not register service workers on
+    certificate errors);
+  - adds the `lan` listener (§3.2) and writes `lanDomain` to the ConfigMap `gateway/platform-info`.
+- `make lan-off` removes the listener, the Secret and the `lanDomain` key.
+- **Projects opt in.** A project that wants phone access reads `lanDomain` from
+  `gateway/platform-info` in its `make deploy` and, when it is set, adds `<name>.<lanDomain>` to
+  its HTTPRoute's `hostnames`. Projects that do not opt in are not reachable from the LAN.
+- The address is then `https://zonebreaker.192-168-0-17.sslip.io:8443`. When the machine's IP
+  changes, run `make lan` again and redeploy the opted-in projects (a DHCP reservation avoids
+  this).
+- **Limits:** use LAN mode only on a trusted network (Windows asks for a firewall rule; allow
+  private networks only). Some routers block public DNS answers that point to private addresses
+  ("DNS rebinding protection"); there the phone needs another DNS server or a router exception.
 
 ## 5. Images
 
@@ -97,34 +167,60 @@ objects), as order-ops already does for its manifests.
   node is arm64 and developer machines are mostly amd64.
 - Tag: the git short SHA, plus `-dirty-<epoch>` when the working tree has uncommitted changes.
   Never `latest`, never a fixed tag such as `local` or `dev` in a deployed manifest: a tag that does
-  not change does not trigger a rollout.
+  not change does not trigger a rollout. (A project may keep a placeholder tag in its overlay that
+  `make deploy` replaces before applying, as order-ops does.) Every project is a git repository.
 - Registries:
 
   | Environment | Registry | How the cluster gets the image |
   |---|---|---|
-  | Local | the k3d registry created by this repository | `docker push`, then pulled by the cluster, as in the cloud |
-  | CI | the CI cluster's k3d registry, or `k3d image import` | either; CI clusters are throwaway |
-  | Cloud | GHCR (`ghcr.io/<owner>/<project>`) | pulled with an image pull secret if the package is private |
+  | Local | `localhost:5005` (registry container `apps-registry`, created by `make up`) | `docker push localhost:5005/<image>:<tag>`; the node pulls the same reference through a registry mirror |
+  | CI | the same, in the CI cluster made by `make up` | as locally |
+  | Cloud | GHCR (`ghcr.io/<owner>/<image>`) | pulled directly if the package is public, with an image pull secret if it is private |
 
-  The image reference in manifests is `${REGISTRY}/<project>:<tag>`, filled in by the overlay or
-  the deploy command. The local registry's exact name and port are fixed in this repository's
-  Phase 1; `k3d image import` is the fallback if the registry causes problems.
-- Runtime rules (as in order-ops): slim base, non-root user, read-only root file system, all
-  capabilities dropped, `seccompProfile: RuntimeDefault`, `automountServiceAccountToken: false`,
-  no secrets in the image.
+  The image reference in manifests is `${REGISTRY}/<image>:<tag>`, filled in by the overlay or
+  the deploy command. `k3d image import` is the fallback if the registry causes problems.
+- A project's build may need steps before `docker build` (zonebreaker exports the Godot game,
+  chess-coach builds its frontend); they belong to its `make image`.
+- Runtime rules: slim base, non-root user, read-only root file system (writable paths as
+  `emptyDir` volumes), all capabilities dropped, `seccompProfile: RuntimeDefault`, no secrets in
+  the image.
 
 ## 6. Workload standards
 
+- **Pod settings:** `automountServiceAccountToken: false` and `enableServiceLinks: false` on every
+  pod (Jobs included). Service links inject a variable per Service, so a Service named
+  `chess-coach` produces `CHESS_COACH_PORT=tcp://…`, which collides with settings prefixed
+  `CHESS_COACH_` and crashed the pod.
 - **Probes:** liveness checks only the process; readiness also checks required dependencies (for
-  example the database). A dependency outage must make pods unready, not restart them.
-- **Resources:** every container sets requests and limits for CPU and memory.
-- **Rollouts:** Deployments use `maxUnavailable: 0`, `maxSurge: 1` and a short `preStop` pause.
-- **Migrations and one-off tasks:** Jobs, not init containers of the app.
-- **State:** each project keeps its own database inside its namespace (for example a PostgreSQL
-  StatefulSet with a PVC). Deleting the namespace deletes the project's data. A shared database
-  server is a later option (§13), not the default.
+  example the database, or that a bundled engine binary starts). A dependency outage must make pods
+  unready, not restart them.
+- **Resources:** every container, init containers and Jobs included, sets requests and limits for
+  CPU and memory.
+- **Rollouts:**
+  - Default: `strategy: RollingUpdate` with `maxUnavailable: 0`, `maxSurge: 1`, and a short
+    `preStop` pause, so a release has no downtime.
+  - Exception: `strategy: Recreate` when the project's SPEC names a **single-writer reason** (for
+    example SQLite on one volume, or background work that two pods would run twice), and accepts the
+    short outage during a release. The project's SPEC also says what would let it switch back
+    (chess-coach: PostgreSQL plus claiming review jobs in the database).
+- **Migrations and one-off tasks:** Jobs, not init containers of the app, run by `make deploy`
+  before the new version serves:
+  - with rolling updates: apply everything except the Deployment, run the Job to completion, then
+    apply the Deployment. A failed migration leaves the old pods serving, and migrations must stay
+    backward-compatible with the old code (add first, remove later);
+  - with `Recreate`: scale the Deployment to zero, run the Job, then apply the Deployment. No old
+    code runs on the new schema, so migrations need not be backward-compatible.
+- **State:** each project keeps its own database inside its namespace. Deleting the namespace
+  deletes the project's data. A shared database server is a later option (§13), not the default.
+- **PostgreSQL:** projects copy `templates/postgres.yaml` from this repository (StatefulSet,
+  headless Service, PVC, `pg_isready` probes, restricted security context, data in a subdirectory
+  of the volume) and keep the copy in their base. A copy, not a remote Kustomize base, so a
+  project's manifests render offline and it upgrades on its own schedule. The template fixes the
+  major version (`postgres:16`) for all projects; a major upgrade is done here first and then in
+  each project, with a dump and restore. The backup CronJob template comes with the cloud phase.
 - **Secrets:** one Secret per project named `<project>-secrets`. Its keys are documented in the
-  project's SPEC and are the same in every environment; only the source differs (§7).
+  project's SPEC and are the same in every environment; only the source differs (§7). Optional
+  keys are allowed (the app then runs without that feature).
 
 ## 7. Project repository layout
 
@@ -137,7 +233,7 @@ deploy/
       cloud/           hostnames *.<domain>, GHCR, replicas and sizes for the VM
 ```
 
-- CI uses the `local` overlay with the CI registry; no separate overlay unless needed.
+- CI uses the `local` overlay; no separate overlay unless needed.
 - Local Secrets come from a git-ignored `secret.env` through a Kustomize `secretGenerator`.
   **Open:** cloud Secrets (created by a script from a password manager, Sealed Secrets, or SOPS),
   decided in the cloud phase.
@@ -146,23 +242,26 @@ deploy/
 
 | Target | What it does |
 |---|---|
-| `make image` | Build the image for the current machine, tagged as in §5 |
+| `make image` | Build the image for the current machine (with any build steps before it), tagged as in §5 |
 | `make image-multiarch` | Build amd64 and arm64 and push to `REGISTRY` |
-| `make deploy` | Build, push to the local registry, apply the `local` overlay with the new tag, run migrations, wait for the rollout |
+| `make deploy` | Build, push to `REGISTRY`, run migrations (§6), apply the overlay with the new tag, wait for the rollout; add the LAN hostname if the project opted in (§4.1) |
 | `make undeploy` | Delete the project's namespace (and with it the project's data) |
 | `make status` | Pods, routes and recent events of the project's namespace |
 
-Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY`, `OVERLAY` (`local`). Projects may add
-their own targets (for example `make seed`).
+Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), `OVERLAY`
+(`local`). Projects may add their own targets (for example `make deploy-seed`).
 
 ### 7.2 Make targets of this repository
 
 | Target | What it does |
 |---|---|
-| `make up` | Create the k3d cluster `apps` with the pinned k3s, the registry and port 8088, then install the platform layer; does nothing that already exists |
+| `make up` | Create the k3d cluster `apps` with the pinned k3s, the registry and port 8088, then install the platform layer; keeps what already exists |
 | `make down` | Delete the cluster and the registry |
 | `make status` | Nodes, gateway, all routes and all namespaces' quotas |
 | `make hosts` | Print the hosts-file lines for the local hostnames (§4) |
+| `make test` | Render the platform overlays, run the rule checker's own tests |
+| `make verify` | Deploy a check app through the registry and the gateway, check 200 and 404, remove it |
+| `make lan` / `make lan-off` | Turn LAN mode on or off (§4.1) |
 
 ## 8. Resource budget
 
@@ -175,34 +274,44 @@ The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tune
 | chess-coach | 600m | 1Gi | 2000m | 3Gi |
 | zonebreaker | 100m | 128Mi | 500m | 512Mi |
 | homepage | 50m | 64Mi | 250m | 256Mi |
+| **Sum** | ~1.75 | ~4.6 Gi | | |
 
-- Each project sizes its quota for the worst moment of a release, not for steady state: the extra
-  pod of a rolling update (`maxSurge`), plus an old pod that still counts while it terminates, plus
-  any Job that runs at the same time. Otherwise new pods are refused with "exceeded quota". Running
-  a migration Job to completion before changing the Deployment keeps the Job and the rollout apart
-  (order-ops does this). Each project's SPEC shows its calculation; the table above follows it
-  (order-ops: its SPEC §14.3).
-- Requests must fit the node (sum of CPU requests ≤ about 1.8 cores). Limits may exceed it; that
-  is overcommit, acceptable for low-traffic personal projects.
-- chess-coach is CPU-bound (engine analysis) and must cap its own concurrency so it cannot starve
-  the others; its quota enforces the upper bound.
+- Each project sizes its quota for the worst moment of a release, not for steady state. Counted
+  at that moment:
+  - with rolling updates: the extra pod of the rollout (`maxSurge`) **and** an old pod that still
+    counts while it terminates;
+  - any Job that runs at the same time. Running the migration Job before the rollout (§6) keeps the
+    two apart;
+  - with `Recreate`: one app pod, or the Job while the app is scaled to zero.
+
+  Otherwise new pods are refused with "exceeded quota". Each project's SPEC shows its calculation
+  and its tests check it; the table follows them (order-ops: its SPEC §14.3; chess-coach: its
+  platform requirements §3.2; zonebreaker: three pods of 150m / 128Mi limits during a rollout).
+- Requests must fit the node (sum of CPU requests ≤ about 1.8 cores, today ~1.75). Limits may
+  exceed it; that is overcommit, acceptable for low-traffic personal projects.
+- chess-coach is CPU-bound (engine analysis) and caps its own concurrency (engine pool size, one
+  thread per engine) so it cannot starve the others; its quota enforces the upper bound.
 - The same quotas apply locally, so a project that does not fit the budget fails locally first.
 
 ## 9. CI
 
 Each project's pipeline has:
 
-1. **test**: lint and tests, including the manifest rules of §3.1 on the rendered overlays.
-2. **deploy-smoke**: create a throwaway k3d cluster with the pinned k3s, install the platform layer
-   from this repository at a pinned tag, deploy the project, and send requests through the gateway
-   with `curl --resolve <host>:<port>:127.0.0.1` (§4). Secrets used by the test go to files and
-   masked variables, never to the log.
+1. **test**: lint and tests, plus `tools/check_app_layer.py` on every rendered overlay (§3.1).
+2. **deploy-smoke**: check out this repository at a pinned tag (`PLATFORM_REF`), run its
+   `make up` to create a throwaway cluster with the pinned k3s, deploy the project with its own
+   `make deploy`, and send requests through the gateway with
+   `curl --resolve <host>:8088:127.0.0.1` (§4). Secrets used by the test go to files and masked
+   variables, never to the log.
 3. **arm64**: build the arm64 image on a GitHub-hosted arm64 runner (`ubuntu-24.04-arm`, available
    to private repositories since January 2026 and counted against the plan's free minutes) and
-   start the container once. Running the full deploy-smoke on arm64 is optional.
+   start the container once. Projects with architecture-specific code add a check that proves it
+   works (chess-coach: a fixed `stockfish bench` whose node count must equal the amd64 build's).
+   Running the full deploy-smoke on arm64 is optional.
 
-This repository should be public (it contains no secrets), so project pipelines can check it out
-at a tag without a token.
+This repository is public (it contains no secrets), so project pipelines can check it out at a tag
+without a token. Tags follow `v<major>.<minor>.<patch>`; a change that breaks a project's
+deployment raises the minor version while the platform is below 1.0.
 
 ## 10. Cloud
 
@@ -212,6 +321,11 @@ at a tag without a token.
   from anywhere and 22 only from the owner's address. The Kubernetes API (6443) is not exposed;
   it is reached through an SSH tunnel, as context `oci` in the developer's kubeconfig.
 - Projects deploy with the same targets using `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`.
+- Apps that need their public address (sign-in callbacks) get it from their cloud overlay, for
+  example `https://chess.<domain>`. OAuth providers accept only HTTPS callbacks, so sign-in waits
+  for this phase.
+- A project without its own accounts must not go public without a `SecurityPolicy` (basic auth or
+  OIDC) on its routes (§3.1).
 - **Open:** domain name, TLS layout (§3.2), cloud Secrets (§7), database backups (for example a
   nightly `pg_dump` CronJob to Object Storage), and whether to put an Oracle Network Load
   Balancer in front of the VM.
@@ -221,46 +335,56 @@ at a tag without a token.
 Common checklist for each project:
 
 - [ ] Remove gateway pieces from the manifests (Gateway, GatewayClass, EnvoyProxy, NodePort and
-      LoadBalancer Services).
+      LoadBalancer Services, host ports, the project's own TLS port and certificate).
 - [ ] Add the namespace labels, ResourceQuota and LimitRange (§3.1, §8).
 - [ ] Add HTTPRoutes to `gateway/public` with hostnames (§4).
+- [ ] Pod settings of §6, including `enableServiceLinks: false`.
 - [ ] Rename the overlay to `local`, add an empty-shell `cloud` overlay.
 - [ ] Tag images as in §5 and deploy through the local registry.
 - [ ] Provide the make targets of §7.1.
-- [ ] Update tests to enforce §3.1, update CI to §9, update the README.
+- [ ] Run `tools/check_app_layer.py` in CI, update CI to §9, update the README.
 - [ ] Delete the old per-project kind cluster.
 
 Project notes:
 
-- **order-ops**: today its base contains GatewayClass, Gateway and HTTPRoute, and its kind overlay
-  an EnvoyProxy on NodePort 30080; `make kind-*` targets create a kind cluster. The MCP server
-  runs on the host and calls the API with httpx, so it needs the hosts-file line for
-  `order-ops.localhost` (§4). Its SPEC §14 and deployment tests change accordingly.
-- **zonebreaker**: today a NodePort Service on 30090 in its own kind cluster, with image tag
-  `local`. Needs a ClusterIP Service, an HTTPRoute, changing tags and a quota.
-- **chess-coach**: its kind overlay copied the order-ops gateway pattern; it adopts this structure
-  before its first deployment. Its SPEC §12 refers to this document.
+- **order-ops** (done in its Phase 9): application layer only; migrations run before the rollout;
+  the MCP server on the host needs the hosts-file line for `order-ops.localhost` (§4). No LAN
+  access needed.
+- **zonebreaker**: static nginx (`nginx-unprivileged`), no database, no Job, no Secret. Today a
+  NodePort Service on 30090 and its own HTTPS on 8443 in its own kind cluster, with image tag
+  `local`. Needs a ClusterIP Service, an HTTPRoute, changing tags, CPU limit 150m per pod, and LAN
+  mode (§4.1) for phone testing, which replaces its own 8443 port. Its CI exports the game with
+  Godot before building the image.
+- **chess-coach**: one FastAPI process with a Stockfish pool. Uses `Recreate` (§6) until it runs
+  on PostgreSQL and claims review jobs in the database; copies the PostgreSQL template; imports
+  its SQLite data once. Its kind cluster `chess-coach` and `deploy/platform/kind/` are deleted on
+  migration. Basic auth or OIDC via `SecurityPolicy` before any public deployment.
 - **homepage**: starts with this structure.
 
-Ports: the current kind clusters publish 8088 and 8090. Delete them before `make up`, because the
-shared cluster uses 8088.
+Ports: the remaining kind clusters publish 8089 (chess-coach), 8090 and 8443 (zonebreaker).
+zonebreaker's 8443 must be freed before `make lan`.
 
 ## 12. Phases of this repository
 
-1. **Local platform**: k3d cluster with pinned k3s and registry, Envoy Gateway, Gateway `public`,
-   `make up/down/status/hosts`, a tiny test route proving the gateway works, CI that runs `make up`
-   in a throwaway cluster.
-2. **First project migrated**: order-ops moved to the new structure; the conventions adjusted
-   from what that teaches.
-3. **Remaining projects**: zonebreaker, chess-coach, then homepage.
-4. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets,
+1. **Local platform** (done): k3d cluster with pinned k3s and registry, Envoy Gateway, Gateway
+   `public`, `make up/down/status/hosts/test/verify`, CI that runs `make up` in a throwaway
+   cluster.
+2. **First project migrated**: order-ops moved to the new structure (done), `enableServiceLinks`
+   and route policies added to the rules, `tools/check_app_layer.py` with its own tests, first tag
+   `v0.1.0`.
+3. **LAN mode**: `make lan` / `make lan-off`, `gateway/platform-info`, mkcert certificate, the
+   large-download check of §3.2, documentation for installing the root CA on Android and iOS.
+4. **Remaining projects**: zonebreaker (needs Phase 3 for phone testing), chess-coach, then
+   homepage.
+5. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets,
    backups, first public deployment.
 
 ## 13. Later
 
 Shared PostgreSQL server with one database per project; centralized logs and metrics (for example
 Loki and Prometheus); GitOps (Argo CD or Flux) for the cloud cluster; NetworkPolicies between
-namespaces.
+namespaces, with default-deny egress and an allow list per project, written in each project's SPEC
+(chess-coach: its LLM provider, Google's and Apple's sign-in endpoints, DNS).
 
 ## 14. Open questions
 
@@ -269,4 +393,3 @@ namespaces.
 3. TLS listener and certificate layout in the cloud.
 4. Database backups and where they are stored.
 5. Whether to put a Network Load Balancer in front of the VM.
-6. Exact local registry name and port (decided in Phase 1).
