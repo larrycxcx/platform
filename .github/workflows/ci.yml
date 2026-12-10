@@ -9,7 +9,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: make test   # kubectl ships with the runner
+      - name: PyYAML for tools/check_app_layer.py (usually preinstalled)
+        run: python3 -c "import yaml" 2>/dev/null || python3 -m pip install --user pyyaml
+      - run: make test   # kubectl and python3 ship with the runner
 
   cluster:
     runs-on: ubuntu-latest

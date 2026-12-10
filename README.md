@@ -40,6 +40,7 @@ flowchart TB
 | `k8s/overlays/local` | Local and CI clusters (HTTP only) |
 | `k8s/overlays/cloud` | Cloud cluster; HTTPS and certificates come in the cloud phase |
 | `check/` | A minimal application used by `make verify` |
+| `tools/check_app_layer.py` | Checks a project's rendered manifests against SPEC §3.1 and §6 |
 
 ## Usage
 
@@ -47,6 +48,7 @@ Requirements: Docker, [k3d](https://k3d.io) (`winget install k3d.k3d`), kubectl,
 
 ```bash
 make up       # cluster "apps", registry localhost:5005, Envoy Gateway, Gateway "public"
+make test     # render, test the rule checker, check the check app (no cluster needed)
 make verify   # push an image, serve it at check.localhost:8088, check 200 and 404, clean up
 make status   # nodes, gateway, routes, quotas
 make hosts    # hosts-file lines for the local hostnames
@@ -69,6 +71,26 @@ A project deploys its own namespace and an HTTPRoute to `gateway/public` (SPEC �
 images to `localhost:5005/<project>:<tag>` and uses the same reference in its manifests: the
 cluster pulls it through a registry mirror. Its CI checks out this repository at a tag and runs
 `make up` to get a throwaway cluster.
+
+Every project checks its manifests with the shared rule checker (Python 3.10+ and PyYAML):
+
+```bash
+kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_layer.py --namespace <project>
+# a manifest applied on its own, e.g. a seed Job: skip the namespace, quota and policy rules
+python3 platform/tools/check_app_layer.py --namespace <project> --partial < deploy/k8s/overlays/local/seed-job.yaml
+```
+
+It prints one line per violation and exits 1, or prints `OK` and exits 0. In GitHub Actions:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    repository: larrycxcx/platform
+    ref: v0.1.0
+    path: platform
+- run: python3 -c "import yaml" 2>/dev/null || python3 -m pip install --user pyyaml
+- run: kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_layer.py --namespace <project>
+```
 
 ## License
 

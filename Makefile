@@ -16,6 +16,11 @@ K3D_CONFIG = .k3d-cluster.yaml
 HOSTS = localhost order-ops.localhost zonebreaker.localhost chess.localhost check.localhost
 CHECK_IMAGE = $(REGISTRY)/platform-check:nginx-1.27
 CHECK_SOURCE = nginxinc/nginx-unprivileged:1.27-alpine
+# python3 where it works (Linux, macOS), python otherwise (Windows has a python3 stub).
+PYTHON ?= $(shell python3 -c "" >/dev/null 2>&1 && echo python3 || echo python)
+CHECK_LAYER = $(PYTHON) tools/check_app_layer.py
+# The check app as it is deployed: the placeholder image replaced by the pushed one.
+CHECK_APP = $(KUBECTL) kustomize check | sed 's|image: platform-check$$|image: $(CHECK_IMAGE)|'
 
 .PHONY: help up down status hosts test verify
 
@@ -24,7 +29,7 @@ help:
 	@echo "down    - delete the cluster and its registry (all projects in it go too)"
 	@echo "status  - nodes, gateway, routes and quotas"
 	@echo "hosts   - print hosts-file lines for the local hostnames (does not edit the file)"
-	@echo "test    - render the platform overlays and the check app (no cluster needed)"
+	@echo "test    - render the overlays, test tools/check_app_layer.py, check the check app (no cluster)"
 	@echo "verify  - deploy the check app through the registry and the gateway, then remove it"
 
 # Idempotent: an existing cluster is kept, the platform layer is (re)applied.
@@ -60,8 +65,8 @@ hosts:
 test:
 	$(KUBECTL) kustomize k8s/overlays/local > /dev/null
 	$(KUBECTL) kustomize k8s/overlays/cloud > /dev/null
-	$(KUBECTL) kustomize check > /dev/null
-	@echo "Overlays and check app render."
+	$(PYTHON) -m unittest discover -s tools
+	$(CHECK_APP) | $(CHECK_LAYER) --namespace platform-check
 
 # Pushes an image to the local registry and serves it through the gateway at check.localhost,
 # so a passing run proves the registry mirror, the namespace label selector and the route.
@@ -69,7 +74,7 @@ verify:
 	docker pull -q $(CHECK_SOURCE)
 	docker tag $(CHECK_SOURCE) $(CHECK_IMAGE)
 	docker push -q $(CHECK_IMAGE)
-	sed 's|image: platform-check |image: $(CHECK_IMAGE) |' check/app.yaml | $(KCTL) apply -f -
+	$(CHECK_APP) | $(KCTL) apply -f -
 	$(KCTL) -n platform-check rollout status deployment/web --timeout=180s
 	@for i in $$(seq 1 30); do \
 		code=$$(curl -s -o /dev/null -w '%{http_code}' \
