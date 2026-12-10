@@ -177,9 +177,11 @@ The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tune
 | homepage | 50m | 64Mi | 250m | 256Mi |
 
 - Each project sizes its quota for the worst moment of a release, not for steady state: the extra
-  pod of a rolling update (`maxSurge`), plus any Job that runs at the same time. Otherwise the
-  rollout stalls on "exceeded quota". Each project's SPEC shows its calculation; the table above
-  follows it (order-ops: its SPEC §14.3).
+  pod of a rolling update (`maxSurge`), plus an old pod that still counts while it terminates, plus
+  any Job that runs at the same time. Otherwise new pods are refused with "exceeded quota". Running
+  a migration Job to completion before changing the Deployment keeps the Job and the rollout apart
+  (order-ops does this). Each project's SPEC shows its calculation; the table above follows it
+  (order-ops: its SPEC §14.3).
 - Requests must fit the node (sum of CPU requests ≤ about 1.8 cores). Limits may exceed it; that
   is overcommit, acceptable for low-traffic personal projects.
 - chess-coach is CPU-bound (engine analysis) and must cap its own concurrency so it cannot starve

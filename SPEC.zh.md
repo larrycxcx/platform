@@ -172,8 +172,10 @@ deploy/
 | homepage | 50m | 64Mi | 250m | 256Mi |
 
 - 每个项目按发布时最紧张的时刻来设定配额，而不是按平时：滚动更新时多出来的那个 Pod
-  （`maxSurge`），加上同时运行的 Job。否则滚动更新会因为 "exceeded quota" 卡住。每个项目的 SPEC
-  写明自己的计算过程，上表以它为准（order-ops 见其 SPEC §14.3）。
+  （`maxSurge`），加上正在终止、仍然占用配额的旧 Pod，再加上同时运行的 Job。否则新 Pod 会因为
+  "exceeded quota" 被拒绝。先让迁移 Job 跑完、再修改 Deployment，可以把 Job 和滚动更新错开
+  （order-ops 就是这样做的）。每个项目的 SPEC 写明自己的计算过程，上表以它为准（order-ops 见其
+  SPEC §14.3）。
 - requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核）。limits 可以超过，这叫超额
   分配（overcommit），对访问量小的个人项目可以接受。
 - chess-coach 是 CPU 密集型的（引擎分析），必须自己限制并发数，避免让其他项目得不到 CPU；它的
