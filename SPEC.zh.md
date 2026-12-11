@@ -296,6 +296,11 @@ deploy/
   上表以它们为准（order-ops 见其 SPEC §14.3；chess-coach 见其平台需求 §3.2；zonebreaker：滚动
   更新时 4 个 Pod，每个 requests 20m / 32Mi、limits 120m / 128Mi，合计 requests 80m / 128Mi、
   limits 480m / 512Mi；内存正好等于配额，所以加 sidecar 或调大内存 limit 之前要先改配额）。
+- **没有余量的配额。** 有两个项目在发布最紧张的时刻，内存 requests 正好等于配额，所以任何调大
+  内存 requests 的改动都要先改配额：
+  - zonebreaker：128Mi / 128Mi（见上）；
+  - chess-coach，滚动更新时：PostgreSQL 256Mi 加两个 384Mi 的应用 Pod = 1024Mi / 1Gi；CPU
+    500m / 600m。迁移 Job 运行时（在滚动更新之前）：400m / 768Mi。
 - requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核，目前约 1.75）。limits 可以
   超过，这叫超额分配（overcommit），对访问量小的个人项目可以接受。
 - chess-coach 是 CPU 密集型的（引擎分析），自己限制并发数（引擎池大小，每个引擎一个线程），
@@ -363,10 +368,11 @@ deploy/
   Secret。ClusterIP Service，HTTPRoute 为 `.wasm` 和 `.pck` 下载设置了 `timeouts.request`（§3.2），
   两个副本，每个 CPU limit 为 120m（§8），并用局域网模式（§4.1）在手机上测试，替代了它原来的
   8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。
-- **chess-coach**（第一步 2026-12-11 完成）：一个 FastAPI 进程加一个 Stockfish 进程池，目前用
-  `Recreate`（§6），SQLite 放在 PVC 里。第二步：复制 `templates/postgres.yaml`，把 SQLite 数据导入
-  一次，用 Job 运行数据库迁移，在数据库里认领复盘任务，然后改回滚动更新。公开部署之前通过
-  `SecurityPolicy` 加 basic auth 或 OIDC。它的 LLM 服务商是 Claude API。
+- **chess-coach**（2026-12-11 完成，分两步）：一个 FastAPI 进程加一个 Stockfish 进程池。先在
+  SQLite 上用 `Recreate`；然后改用 `templates/postgres.yaml` 的 PostgreSQL（和模板一致），把 SQLite
+  数据导入一次，在滚动更新之前用 Job 运行 Alembic 迁移（§6），在数据库里认领复盘任务，并改用
+  滚动更新。公开部署之前通过 `SecurityPolicy` 加 basic auth 或 OIDC；备份在云上阶段做。它的
+  LLM 服务商是 Claude API。
 - **homepage**：一开始就使用本结构。
 
 
@@ -379,8 +385,8 @@ deploy/
 3. **局域网模式**（已完成）：`make lan` / `make lan-off` / `make lan-ca` / `make verify-lan`、
    `gateway/platform-info`、mkcert 证书、§3.2 的大文件下载检查（它发现了 15 秒的默认超时），以及
    在 Android 和 iOS 上安装根证书的说明。
-4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（第一步已完成；PostgreSQL 那一步使用
-   `v0.3.0` 加入的 `templates/postgres.yaml`），然后是 homepage。
+4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（已完成，使用 `v0.3.0` 的
+   `templates/postgres.yaml` 运行 PostgreSQL），然后是 homepage。
 5. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret 和镜像拉取
    凭证、备份 CronJob 和 `SecurityPolicy` 模板，以及第一次公开部署。
 

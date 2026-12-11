@@ -326,6 +326,11 @@ The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tune
   platform requirements §3.2; zonebreaker: four pods during a rollout, each requesting 20m / 32Mi
   with limits 120m / 128Mi, so 80m / 128Mi requested and 480m / 512Mi as limits; memory is exactly
   at the quota, so a sidecar or a larger memory limit needs a quota change first).
+- **Quotas with no headroom.** Two projects reach their memory-request quota exactly at the worst
+  moment of a release, so any larger memory request must raise the quota first:
+  - zonebreaker: 128Mi of 128Mi (above);
+  - chess-coach, during a rolling update: PostgreSQL 256Mi plus two app pods of 384Mi = 1024Mi
+    of 1Gi; CPU 500m of 600m. While the migration Job runs (before the rollout): 400m / 768Mi.
 - Requests must fit the node (sum of CPU requests ≤ about 1.8 cores, today ~1.75). Limits may
   exceed it; that is overcommit, acceptable for low-traffic personal projects.
 - chess-coach is CPU-bound (engine analysis) and caps its own concurrency (engine pool size, one
@@ -400,11 +405,12 @@ Project notes:
   downloads (§3.2), two replicas with a CPU limit of 120m each (§8), and LAN mode (§4.1) for
   phone testing, which replaced its own 8443 port. Its CI exports the game with Godot before
   building the image.
-- **chess-coach** (first step done 2026-12-11): one FastAPI process with a Stockfish pool,
-  running with `Recreate` (§6) on SQLite in a PVC. Second step: copy `templates/postgres.yaml`,
-  import the SQLite data once, run migrations as a Job, claim review jobs in the database, then
-  switch back to rolling updates. Basic auth or OIDC via `SecurityPolicy` before any public
-  deployment. Its LLM provider is the Claude API.
+- **chess-coach** (done 2026-12-11, in two steps): one FastAPI process with a Stockfish pool.
+  First on SQLite with `Recreate`; then PostgreSQL from `templates/postgres.yaml` (identical to
+  the template), the SQLite data imported once, Alembic migrations as a Job before the rollout
+  (§6), review jobs claimed in the database, and rolling updates. Basic auth or OIDC via
+  `SecurityPolicy` before any public deployment; backups come with the cloud phase. Its LLM
+  provider is the Claude API.
 - **homepage**: starts with this structure.
 
 
@@ -419,8 +425,8 @@ Project notes:
 3. **LAN mode** (done): `make lan` / `make lan-off` / `make lan-ca` / `make verify-lan`,
    `gateway/platform-info`, mkcert certificate, the large-download check of §3.2 (which found the
    15 s default), documentation for installing the root CA on Android and iOS.
-4. **Remaining projects**: zonebreaker (done), chess-coach (first step done; its PostgreSQL
-   step uses `templates/postgres.yaml`, added in `v0.3.0`), then homepage.
+4. **Remaining projects**: zonebreaker (done), chess-coach (done, on PostgreSQL from
+   `templates/postgres.yaml` of `v0.3.0`), then homepage.
 5. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets
    and image pull secrets, the backup CronJob and `SecurityPolicy` templates, first public
    deployment.
