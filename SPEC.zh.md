@@ -457,8 +457,8 @@ deploy/
 4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（已完成，使用 `v0.3.0` 的
    `templates/postgres.yaml` 运行 PostgreSQL），然后是 homepage。
 5. **云**：A1 虚拟机上的 k3s（已完成）、带 HTTPS 和 cert-manager 的平台层云上 overlay（已完成）、
-   basic auth 模板（已完成，`v0.5.0`）、节点上的 GHCR 凭证（已完成）、由 CI 发布的镜像、Secret、备份 CronJob 模板，以及第一次公开
-   部署。
+   basic auth 模板（已完成，`v0.5.0`）、节点上的 GHCR 凭证（已完成）、由 CI 发布的镜像（zonebreaker 已完成）、Secret、备份 CronJob 模板，以及第一次公开
+   部署（zonebreaker，https://zonebreaker.lcxwork.com，2026-12-11）。
 
 ## 13. 以后
 

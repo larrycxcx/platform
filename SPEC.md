@@ -505,7 +505,8 @@ Project notes:
    `templates/postgres.yaml` of `v0.3.0`), then homepage.
 5. **Cloud**: k3s on the A1 VM (done), cloud overlay of the platform with HTTPS and
    cert-manager (done), the basic-auth template (done, `v0.5.0`), GHCR credentials on the node
-   (done), images published by CI, Secrets, the backup CronJob template, first public deployment.
+   (done), images published by CI (zonebreaker done), Secrets, the backup CronJob template, first
+   public deployment (zonebreaker at https://zonebreaker.lcxwork.com, 2026-12-11).
 
 ## 13. Later
 
