@@ -6,6 +6,7 @@ resources:
   - namespace.yaml
   - gatewayclass.yaml
   - gateway.yaml
+  - platform-info.yaml
 labels:
   - pairs:
       app.kubernetes.io/part-of: platform

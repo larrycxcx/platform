@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -103,7 +104,8 @@ class ValidLayerTest(CheckTestCase):
 
     def test_platform_check_app_passes_with_its_deployed_image(self) -> None:
         text = (ROOT / "check" / "app.yaml").read_text(encoding="utf-8")
-        text = text.replace("image: platform-check ", "image: localhost:5005/platform-check:nginx-1.27 ")
+        deployed = "image: localhost:5005/platform-check:nginx-1.27"
+        text = re.sub(r"image: platform-check(?=\s)", deployed, text)
         docs = checker.load_documents(io.StringIO(text))
         self.assertEqual([str(v) for v in checker.check(docs, "platform-check")], [])
 

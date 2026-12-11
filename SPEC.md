@@ -1,6 +1,7 @@
 # Platform: shared deployment conventions (draft)
 
-Status: draft, revision 2 (2026-12-10). Revision 2 takes in the requirements written by
+Status: draft, revision 3 (2026-12-10). Revision 3 records LAN mode as built (§4.1) and the
+measured gateway timeout (§3.2). Revision 2 took in the requirements written by
 chess-coach (`docs/platform-requirements.md`) and zonebreaker (`deploy/zonebreaker-platform-spec.md`)
 and what the order-ops migration taught. This document is shared by every project that runs on the
 platform (today: order-ops, zonebreaker, chess-coach; later: homepage). Each project's own SPEC
@@ -107,9 +108,11 @@ versions of the same rules.
   Apple sign-in callback is a cross-site form POST). Projects set their own headers in their
   responses. A header for every project would be a decision recorded here first.
 - **Timeouts and sizes:** static downloads of tens of MB (zonebreaker's `.wasm` and `.pck`) must
-  complete on a slow phone connection. Phase 3 verifies this with a large file through the
-  gateway; if Envoy Gateway's default route timeout would cut it, the project raises the timeout on
-  its own HTTPRoute.
+  complete on a slow phone connection. **Measured in Phase 3:** Envoy Gateway ends every response
+  15 s after the request by default (Envoy's route timeout; access log `response_timeout`, flag
+  `UT`), so a 50 MB file at 1 MB/s was cut. The platform keeps that default: a project whose route
+  serves large files raises the timeout on that route's rule (`timeouts.request`, for example
+  `300s`), as the check app does. `make verify-lan` downloads 50 MB at 1 MB/s to prove it.
 
 ## 4. Hostnames and ports
 
@@ -149,8 +152,20 @@ network, off by default:
     as Secret `gateway/lan-tls`; the phone trusts it after installing mkcert's root CA once
     (a self-signed certificate is not enough: browsers do not register service workers on
     certificate errors);
-  - adds the `lan` listener (§3.2) and writes `lanDomain` to the ConfigMap `gateway/platform-info`.
-- `make lan-off` removes the listener, the Secret and the `lanDomain` key.
+  - adds the `lan` listener (§3.2) and writes `lanDomain` to the ConfigMap `gateway/platform-info`
+    (which `make up` creates empty).
+  - It checks first that the port is free (`LAN_HTTPS_PORT=<port>` chooses another): k3d v5.9.0
+    leaves its load balancer stopped when publishing a port fails, which would take 8088 down
+    for every project.
+- **Ownership.** The platform layer and LAN mode are applied with server-side apply as two field
+  managers, `platform` and `platform-lan`. Gateway listeners merge by name, so `make up` keeps the
+  `lan` listener and `make lan-off` removes only what LAN mode added.
+- `make lan-off` removes the listener, the Secret, the `lanDomain` key and the port.
+- `make lan-ca` prints where mkcert's root certificate is; the README describes installing it on
+  Android and iOS. `make lan` does not run `mkcert -install` on the host.
+- `make verify-lan` serves the check app at `check.<lanDomain>`, connects to the LAN address with
+  mkcert's root certificate, and runs the slow download of §3.2. The platform CI runs `make lan`,
+  `make up`, `make verify-lan` and `make lan-off`.
 - **Projects opt in.** A project that wants phone access reads `lanDomain` from
   `gateway/platform-info` in its `make deploy` and, when it is set, adds `<name>.<lanDomain>` to
   its HTTPRoute's `hostnames`. Projects that do not opt in are not reachable from the LAN.
@@ -262,6 +277,8 @@ Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), 
 | `make test` | Render the platform overlays, run the rule checker's own tests |
 | `make verify` | Deploy a check app through the registry and the gateway, check 200 and 404, remove it |
 | `make lan` / `make lan-off` | Turn LAN mode on or off (§4.1) |
+| `make lan-ca` | Print where mkcert's root certificate is, to install on a phone |
+| `make verify-lan` | Check app over the LAN listener plus a slow 50 MB download (§3.2, §4.1) |
 
 ## 8. Resource budget
 
@@ -355,7 +372,8 @@ Project notes:
 - **zonebreaker**: static nginx (`nginx-unprivileged`), no database, no Job, no Secret. Today a
   NodePort Service on 30090 and its own HTTPS on 8443 in its own kind cluster, with image tag
   `local`. Needs a ClusterIP Service, an HTTPRoute, changing tags, CPU limit 120m per pod (§8), and LAN
-  mode (§4.1) for phone testing, which replaces its own 8443 port. Its CI exports the game with
+  mode (§4.1) for phone testing, which replaces its own 8443 port. Its route sets
+  `timeouts.request` for the `.wasm` and `.pck` downloads (§3.2). Its CI exports the game with
   Godot before building the image.
 - **chess-coach**: one FastAPI process with a Stockfish pool. Uses `Recreate` (§6) until it runs
   on PostgreSQL and claims review jobs in the database; copies the PostgreSQL template; imports
@@ -364,7 +382,8 @@ Project notes:
 - **homepage**: starts with this structure.
 
 Ports: the remaining kind clusters publish 8089 (chess-coach), 8090 and 8443 (zonebreaker).
-zonebreaker's 8443 must be freed before `make lan`.
+zonebreaker's 8443 must be freed before `make lan` uses its default port; until then
+`make lan LAN_HTTPS_PORT=9443`.
 
 ## 12. Phases of this repository
 
@@ -374,8 +393,9 @@ zonebreaker's 8443 must be freed before `make lan`.
 2. **First project migrated**: order-ops moved to the new structure (done), `enableServiceLinks`
    and route policies added to the rules, `tools/check_app_layer.py` with its own tests, first tag
    `v0.1.0`.
-3. **LAN mode**: `make lan` / `make lan-off`, `gateway/platform-info`, mkcert certificate, the
-   large-download check of §3.2, documentation for installing the root CA on Android and iOS.
+3. **LAN mode** (done): `make lan` / `make lan-off` / `make lan-ca` / `make verify-lan`,
+   `gateway/platform-info`, mkcert certificate, the large-download check of §3.2 (which found the
+   15 s default), documentation for installing the root CA on Android and iOS.
 4. **Remaining projects**: zonebreaker (needs Phase 3 for phone testing), chess-coach, then
    homepage.
 5. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets,

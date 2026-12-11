@@ -1,0 +1,8 @@
+# Facts about the platform that projects read at deploy time (SPEC §4.1). Empty in the base;
+# `make lan` adds lanDomain. Projects read it with
+#   kubectl -n gateway get configmap platform-info -o jsonpath='{.data.lanDomain}'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-info
+  namespace: gateway

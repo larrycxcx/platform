@@ -18,15 +18,25 @@ jobs:
     timeout-minutes: 20
     env:
       K3D_VERSION: v5.9.0
+      MKCERT_VERSION: v1.4.4
     steps:
       - uses: actions/checkout@v4
-      - name: Install k3d
+      - name: Install k3d and mkcert
         run: |
           # Into RUNNER_TEMP: the checkout already has a k3d/ directory.
           curl -fsSLo "$RUNNER_TEMP/k3d" "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
           sudo install -m 0755 "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
+          curl -fsSLo "$RUNNER_TEMP/mkcert" "https://github.com/FiloSottile/mkcert/releases/download/${MKCERT_VERSION}/mkcert-${MKCERT_VERSION}-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/mkcert" /usr/local/bin/mkcert
       - run: make up
       - run: make verify
+      - name: LAN mode on, check it with a slow 50 MB download, off again
+        run: |
+          make lan
+          make up   # must keep the LAN listener
+          make verify-lan
+          make lan-off
+          test -z "$(kubectl --context k3d-apps -n gateway get configmap platform-info -o jsonpath='{.data.lanDomain}')"
       - name: Diagnostics on failure
         if: failure()
         run: |

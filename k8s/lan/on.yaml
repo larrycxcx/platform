@@ -1,0 +1,34 @@
+# LAN mode (SPEC §4.1). `make lan` replaces LAN_DOMAIN and applies this with server-side apply as
+# field manager "platform-lan", so the `lan` listener and the lanDomain key belong to LAN mode:
+# `make up` (field manager "platform") keeps them, and `make lan-off` removes only them.
+# The Secret gateway/lan-tls is created by `make lan` from the mkcert certificate.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: gateway
+spec:
+  gatewayClassName: envoy
+  listeners:
+    - name: lan
+      protocol: HTTPS
+      port: 443   # published on 0.0.0.0:LAN_HTTPS_PORT (8443) by k3d's load balancer
+      hostname: "*.LAN_DOMAIN"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: lan-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              gateway-access: "true"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-info
+  namespace: gateway
+data:
+  lanDomain: LAN_DOMAIN   # projects that opt in add <name>.<lanDomain> to their route hostnames

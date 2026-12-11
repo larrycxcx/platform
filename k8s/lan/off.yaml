@@ -1,0 +1,16 @@
+# `make lan-off` applies this as field manager "platform-lan". Server-side apply removes every
+# field that manager set before and no longer sets: the `lan` listener and the lanDomain key.
+# What the platform layer itself set (field manager "platform") stays.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public
+  namespace: gateway
+spec:
+  gatewayClassName: envoy
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: platform-info
+  namespace: gateway

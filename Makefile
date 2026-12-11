@@ -21,8 +21,30 @@ PYTHON ?= $(shell python3 -c "" >/dev/null 2>&1 && echo python3 || echo python)
 CHECK_LAYER = $(PYTHON) tools/check_app_layer.py
 # The check app as it is deployed: the placeholder image replaced by the pushed one.
 CHECK_APP = $(KUBECTL) kustomize check | sed 's|image: platform-check$$|image: $(CHECK_IMAGE)|'
+# The platform layer is applied server-side as field manager "platform", LAN mode as
+# "platform-lan": each removes only its own fields (SPEC §4.1).
+APPLY_PLATFORM = $(KCTL) apply --server-side --force-conflicts --field-manager=platform -f -
+APPLY_LAN = $(KCTL) apply --server-side --force-conflicts --field-manager=platform-lan -f -
 
-.PHONY: help up down status hosts test verify
+# LAN mode (SPEC §4.1). LAN_IP is detected; give it when the detected address is wrong.
+MKCERT ?= mkcert
+LAN_IP ?= $(shell $(PYTHON) tools/lan_ip.py)
+LAN_DOMAIN = $(subst .,-,$(LAN_IP)).sslip.io
+LAN_HTTPS_PORT ?= 8443
+LAN_PORT_MAP = 0.0.0.0:$(LAN_HTTPS_PORT):443@loadbalancer
+# mkcert's certificate and key for the Secret; git-ignored, overwritten by every `make lan`.
+LAN_DIR = .lan
+SERVERLB = k3d-$(CLUSTER)-serverlb
+# Fails when the port is taken. Checked first because a failed `k3d cluster edit` leaves the
+# load balancer stopped (k3d v5.9.0), which takes port 8088 down for every project.
+PORT_FREE = $(PYTHON) -c "import socket, sys; socket.socket().bind(('0.0.0.0', int(sys.argv[1])))"
+# The lanDomain the cluster has now (empty when LAN mode is off).
+CURRENT_LAN_DOMAIN = $(KCTL) -n gateway get configmap platform-info -o jsonpath='{.data.lanDomain}'
+# The download check: 50 MB at 1 MB/s takes about 50 s, longer than Envoy's usual 15 s.
+SLOW_RATE ?= 1M
+BIG_FILE_BYTES = 52428800
+
+.PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan
 
 help:
 	@echo "up      - create the k3d cluster, registry and port $(HOST_HTTP_PORT), install the platform layer"
@@ -31,6 +53,10 @@ help:
 	@echo "hosts   - print hosts-file lines for the local hostnames (does not edit the file)"
 	@echo "test    - render the overlays, test tools/check_app_layer.py, check the check app (no cluster)"
 	@echo "verify  - deploy the check app through the registry and the gateway, then remove it"
+	@echo "lan     - LAN mode on: HTTPS on 0.0.0.0:$(LAN_HTTPS_PORT) for *.<ip>.sslip.io (LAN_IP=...)"
+	@echo "lan-off - LAN mode off: listener, certificate Secret, lanDomain and port removed"
+	@echo "lan-ca  - where mkcert's root certificate is, to install on a phone"
+	@echo "verify-lan - check app over the LAN listener, plus a slow 50 MB download"
 
 # Idempotent: an existing cluster is kept, the platform layer is (re)applied.
 up:
@@ -46,7 +72,7 @@ up:
 	$(KCTL) apply --server-side --force-conflicts \
 		-f https://github.com/envoyproxy/gateway/releases/download/$(ENVOY_GATEWAY_VERSION)/install.yaml
 	$(KCTL) -n envoy-gateway-system wait --for=condition=Available deployment/envoy-gateway --timeout=300s
-	$(KUBECTL) kustomize k8s/overlays/$(OVERLAY) | $(KCTL) apply -f -
+	$(KUBECTL) kustomize k8s/overlays/$(OVERLAY) | $(APPLY_PLATFORM)
 	$(KCTL) -n gateway wait --for=condition=Programmed gateway/public --timeout=300s
 	@echo "Platform ready: context $(CONTEXT), entry http://<host>:$(HOST_HTTP_PORT), registry $(REGISTRY)"
 
@@ -67,15 +93,20 @@ test:
 	$(KUBECTL) kustomize k8s/overlays/cloud > /dev/null
 	$(PYTHON) -m unittest discover -s tools
 	$(CHECK_APP) | $(CHECK_LAYER) --namespace platform-check
+	sed 's/LAN_DOMAIN/192-0-2-1.sslip.io/' k8s/lan/on.yaml \
+		| $(PYTHON) -c "import sys, yaml; assert len(list(yaml.safe_load_all(sys.stdin))) == 2"
+	$(PYTHON) -c "import sys, yaml; assert len(list(yaml.safe_load_all(sys.stdin))) == 2" < k8s/lan/off.yaml
 
 # Pushes an image to the local registry and serves it through the gateway at check.localhost,
 # so a passing run proves the registry mirror, the namespace label selector and the route.
-verify:
+check-deploy:
 	docker pull -q $(CHECK_SOURCE)
 	docker tag $(CHECK_SOURCE) $(CHECK_IMAGE)
 	docker push -q $(CHECK_IMAGE)
 	$(CHECK_APP) | $(KCTL) apply -f -
 	$(KCTL) -n platform-check rollout status deployment/web --timeout=180s
+
+verify: check-deploy
 	@for i in $$(seq 1 30); do \
 		code=$$(curl -s -o /dev/null -w '%{http_code}' \
 			--resolve check.localhost:$(HOST_HTTP_PORT):127.0.0.1 http://check.localhost:$(HOST_HTTP_PORT)/); \
@@ -87,4 +118,70 @@ verify:
 		--resolve other.localhost:$(HOST_HTTP_PORT):127.0.0.1 http://other.localhost:$(HOST_HTTP_PORT)/); \
 	if [ "$$code" = 404 ]; then echo "Unknown hostname gets 404, as expected."; \
 	else echo "Unknown hostname returned $$code, expected 404."; exit 1; fi
+	$(KCTL) delete namespace platform-check --wait=false
+
+# LAN mode on (SPEC §4.1). Idempotent: rerun it when the machine's address changes. The port is
+# added to k3d's load balancer container only; the cluster and its projects keep running.
+lan:
+	@test -n "$(LAN_IP)" || { echo "No LAN address found; run make lan LAN_IP=<address>."; exit 1; }
+	@if docker port $(SERVERLB) 443/tcp 2>/dev/null | grep -q ':$(LAN_HTTPS_PORT)$$'; then \
+		echo "Port $(LAN_HTTPS_PORT) is already published."; \
+	elif ! $(PORT_FREE) $(LAN_HTTPS_PORT) 2>/dev/null; then \
+		echo "Port $(LAN_HTTPS_PORT) is in use; free it or run make lan LAN_HTTPS_PORT=<port>."; \
+		exit 1; \
+	elif ! $(K3D) cluster edit $(CLUSTER) --port-add $(LAN_PORT_MAP); then \
+		docker start $(SERVERLB) >/dev/null; \
+		echo "k3d could not publish the port; the load balancer was restarted as it was."; \
+		exit 1; \
+	fi
+	@mkdir -p $(LAN_DIR)
+	$(MKCERT) -cert-file $(LAN_DIR)/tls.crt -key-file $(LAN_DIR)/tls.key '*.$(LAN_DOMAIN)'
+	$(KCTL) -n gateway create secret tls lan-tls --cert=$(LAN_DIR)/tls.crt --key=$(LAN_DIR)/tls.key \
+		--dry-run=client -o yaml | $(APPLY_LAN)
+	sed 's/LAN_DOMAIN/$(LAN_DOMAIN)/' k8s/lan/on.yaml | $(APPLY_LAN)
+	$(KCTL) -n gateway wait --for=condition=Programmed gateway/public --timeout=120s
+	@echo "LAN mode on: https://<name>.$(LAN_DOMAIN):$(LAN_HTTPS_PORT) for projects that opt in."
+	@echo "Phones must trust mkcert's root certificate once: make lan-ca."
+
+lan-off:
+	$(APPLY_LAN) < k8s/lan/off.yaml
+	$(KCTL) -n gateway delete secret lan-tls --ignore-not-found
+	@if docker port $(SERVERLB) 443/tcp 2>/dev/null | grep -q ':$(LAN_HTTPS_PORT)$$'; then \
+		$(K3D) cluster edit $(CLUSTER) --port-delete $(LAN_PORT_MAP); \
+	fi
+	@echo "LAN mode off. Redeploy opted-in projects to drop their LAN hostnames."
+
+lan-ca:
+	@echo "Install this file on the phone (see README, LAN mode):"
+	@echo "$$($(MKCERT) -CAROOT)/rootCA.pem"
+
+# Serves the check app at check.<lanDomain> over the LAN listener, the way projects opt in, and
+# connects to the machine's LAN address (not 127.0.0.1), so the 0.0.0.0 binding is tested too.
+# --ssl-no-revoke: Windows curl (Schannel) otherwise rejects a certificate without revocation info.
+verify-lan: check-deploy
+	@lan=$$($(CURRENT_LAN_DOMAIN)); \
+	if [ -z "$$lan" ]; then echo "LAN mode is off; run make lan first."; exit 1; fi; \
+	$(KCTL) -n platform-check patch httproute web --type=json \
+		-p "[{\"op\":\"add\",\"path\":\"/spec/hostnames/-\",\"value\":\"check.$$lan\"}]"; \
+	url="https://check.$$lan:$(LAN_HTTPS_PORT)"; \
+	ca="$$($(MKCERT) -CAROOT)/rootCA.pem"; \
+	resolve="check.$$lan:$(LAN_HTTPS_PORT):$(LAN_IP)"; \
+	for i in $$(seq 1 30); do \
+		code=$$(curl -s -o /dev/null -w '%{http_code}' --cacert "$$ca" --ssl-no-revoke --resolve "$$resolve" "$$url/"); \
+		if [ "$$code" = 200 ]; then echo "$$url answered 200 with a trusted certificate."; break; fi; \
+		sleep 2; \
+	done; \
+	if [ "$$code" != 200 ]; then echo "LAN check failed (last status $$code)."; exit 1; fi; \
+	echo "Downloading 50 MB at $(SLOW_RATE)/s through the gateway ..."; \
+	result=$$(curl -s -o /dev/null --limit-rate $(SLOW_RATE) -w '%{http_code} %{size_download} %{time_total}' \
+		--cacert "$$ca" --ssl-no-revoke --resolve "$$resolve" "$$url/files/big.bin"); \
+	echo "status, bytes, seconds: $$result"; \
+	set -- $$result; \
+	if [ "$$1" != 200 ] || [ "$$2" != $(BIG_FILE_BYTES) ]; then echo "Slow download was cut."; exit 1; fi; \
+	echo "Slow download complete: the route's raised timeout lets long downloads finish."; \
+	if curl -s -o /dev/null --cacert "$$ca" --ssl-no-revoke --max-time 10 "$$url/"; then \
+		echo "Public DNS (sslip.io) resolves check.$$lan from this machine."; \
+	else \
+		echo "Note: check.$$lan does not resolve through DNS here (router DNS rebinding protection?)."; \
+	fi
 	$(KCTL) delete namespace platform-check --wait=false

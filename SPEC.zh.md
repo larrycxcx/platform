@@ -2,7 +2,8 @@
 
 > 本文是 `SPEC.md` 的中文译本，供阅读参考。以英文版为准。
 
-状态：草稿，第 2 版（2026-12-10）。第 2 版纳入了 chess-coach（`docs/platform-requirements.md`）和
+状态：草稿，第 3 版（2026-12-10）。第 3 版记录已实现的局域网模式（§4.1）和实测的网关超时
+（§3.2）。第 2 版纳入了 chess-coach（`docs/platform-requirements.md`）和
 zonebreaker（`deploy/zonebreaker-platform-spec.md`）提出的需求，以及迁移 order-ops 的经验。本文档
 由所有运行在这个平台上的项目共用（目前有 order-ops、zonebreaker、chess-coach，以后还有
 homepage）。各项目自己的 SPEC 引用本文档，不再重复其内容。修改在这里（`platform` 仓库）进行，
@@ -98,8 +99,10 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
   的 Apple 登录回调是跨站表单 POST）。响应头由项目自己在响应里设置。如果要给所有项目统一加某个
   头，先在这里记录决定。
 - **超时和大小：** 几十 MB 的静态下载（zonebreaker 的 `.wasm` 和 `.pck`）必须能在手机的慢速网络
-  上下载完。第 3 阶段用一个大文件经过网关来验证；如果 Envoy Gateway 默认的路由超时会把它截断，
-  由项目在自己的 HTTPRoute 上调大超时。
+  上下载完。**第 3 阶段实测：** Envoy Gateway 默认在请求开始 15 秒后结束每个响应（Envoy 的路由
+  超时；访问日志里是 `response_timeout`，标志 `UT`），所以以 1 MB/s 下载 50 MB 的文件会被截断。
+  平台保留这个默认值：路由要提供大文件的项目，在该路由规则上调大超时（`timeouts.request`，例如
+  `300s`），检查应用就是这样做的。`make verify-lan` 以 1 MB/s 下载 50 MB 来验证。
 
 ## 4. 域名和端口
 
@@ -134,8 +137,19 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
   - 用 [mkcert](https://github.com/FiloSottile/mkcert) 生成通配证书 `*.<局域网域名>`，存为 Secret
     `gateway/lan-tls`；手机装一次 mkcert 的根证书之后就信任它（自签名证书不够用：证书报错时，
     浏览器不会注册 service worker）；
-  - 加上 `lan` 监听器（§3.2），并把 `lanDomain` 写入 ConfigMap `gateway/platform-info`。
-- `make lan-off` 删除这个监听器、Secret 和 `lanDomain`。
+  - 加上 `lan` 监听器（§3.2），并把 `lanDomain` 写入 ConfigMap `gateway/platform-info`
+    （`make up` 会创建这个空的 ConfigMap）。
+  - 先检查端口是否空闲（`LAN_HTTPS_PORT=<端口>` 可以换一个）：k3d v5.9.0 发布端口失败时会让它的
+    负载均衡器停着，这会让所有项目的 8088 都断掉。
+- **归属。** 平台层和局域网模式都用 server-side apply 应用，分属两个字段管理者：`platform` 和
+  `platform-lan`。Gateway 的监听器按名字合并，所以 `make up` 会保留 `lan` 监听器，`make lan-off`
+  也只删除局域网模式加上的内容。
+- `make lan-off` 删除这个监听器、Secret、`lanDomain` 和端口。
+- `make lan-ca` 打印 mkcert 根证书的位置；README 说明了在 Android 和 iOS 上怎么安装。`make lan`
+  不会在主机上运行 `mkcert -install`。
+- `make verify-lan` 让检查应用以 `check.<lanDomain>` 提供服务，用 mkcert 的根证书连接局域网地址，
+  并做 §3.2 的慢速下载。平台的 CI 会依次运行 `make lan`、`make up`、`make verify-lan` 和
+  `make lan-off`。
 - **项目自己选择是否加入。** 想在手机上访问的项目，在它的 `make deploy` 里读取
   `gateway/platform-info` 的 `lanDomain`，有值时把 `<名字>.<lanDomain>` 加到自己 HTTPRoute 的
   `hostnames` 里。不加入的项目从局域网访问不到。
@@ -239,6 +253,8 @@ deploy/
 | `make test` | 渲染平台层的 overlay，运行规则检查工具自己的测试 |
 | `make verify` | 通过镜像仓库和网关部署一个检查用的应用，检查 200 和 404，然后删除它 |
 | `make lan` / `make lan-off` | 打开或关闭局域网模式（§4.1） |
+| `make lan-ca` | 打印 mkcert 根证书的位置，用来装到手机上 |
+| `make verify-lan` | 通过局域网监听器访问检查应用，再慢速下载 50 MB（§3.2、§4.1） |
 
 ## 8. 资源预算
 
@@ -322,7 +338,8 @@ deploy/
 - **zonebreaker**：静态 nginx（`nginx-unprivileged`），没有数据库、Job 和 Secret。现在在自己的
   kind 集群里用 NodePort 30090 的 Service，并在 8443 上自带 HTTPS，镜像 tag 是 `local`。需要改成
   ClusterIP Service，加上 HTTPRoute，tag 每次不同，每个 Pod 的 CPU limit 为 120m（§8），并用局域网模式
-  （§4.1）在手机上测试，替代它自己的 8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。
+  （§4.1）在手机上测试，替代它自己的 8443 端口。它的路由要为 `.wasm` 和 `.pck` 下载设置
+  `timeouts.request`（§3.2）。它的 CI 在构建镜像前先用 Godot 导出游戏。
 - **chess-coach**：一个 FastAPI 进程加一个 Stockfish 进程池。在换成 PostgreSQL 并在数据库里认领
   复盘任务之前，使用 `Recreate`（§6）；复制 PostgreSQL 模板；把 SQLite 数据导入一次。迁移时删除
   它的 kind 集群 `chess-coach` 和 `deploy/platform/kind/`。公开部署之前通过 `SecurityPolicy` 加
@@ -330,7 +347,7 @@ deploy/
 - **homepage**：一开始就使用本结构。
 
 端口：剩下的 kind 集群发布了 8089（chess-coach）、8090 和 8443（zonebreaker）。执行 `make lan`
-之前，必须先释放 zonebreaker 的 8443。
+之前，必须先释放 zonebreaker 的 8443；在那之前用 `make lan LAN_HTTPS_PORT=9443`。
 
 ## 12. 本仓库的开发阶段
 
@@ -338,8 +355,9 @@ deploy/
    `public`、`make up/down/status/hosts/test/verify`，以及在临时集群里运行 `make up` 的 CI。
 2. **迁移第一个项目**：order-ops 改成新结构（已完成），规则里加入 `enableServiceLinks` 和路由
    策略，`tools/check_app_layer.py` 及其测试，第一个 tag `v0.1.0`。
-3. **局域网模式**：`make lan` / `make lan-off`、`gateway/platform-info`、mkcert 证书、§3.2 的
-   大文件下载检查，以及在 Android 和 iOS 上安装根证书的说明。
+3. **局域网模式**（已完成）：`make lan` / `make lan-off` / `make lan-ca` / `make verify-lan`、
+   `gateway/platform-info`、mkcert 证书、§3.2 的大文件下载检查（它发现了 15 秒的默认超时），以及
+   在 Android 和 iOS 上安装根证书的说明。
 4. **迁移其余项目**：zonebreaker（手机测试需要第 3 阶段）、chess-coach，然后是 homepage。
 5. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret、备份，以及
    第一次公开部署。
