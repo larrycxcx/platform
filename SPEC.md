@@ -260,7 +260,9 @@ network, off by default:
   - The backup CronJob template comes with the cloud phase.
 - **Secrets:** one Secret per project named `<project>-secrets`. Its keys are documented in the
   project's SPEC and are the same in every environment; only the source differs (§7). Optional
-  keys are allowed (the app then runs without that feature).
+  keys are allowed (the app then runs without that feature). Keys are read one by one
+  (`secretKeyRef`), not with `envFrom`, so a key that is not a valid variable name, such as
+  `.htpasswd` for basic auth (§10), can live in the same Secret.
 
 ## 7. Project repository layout
 
@@ -305,6 +307,7 @@ Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), 
 | `make lan-ca` | Print where mkcert's root certificate is, to install on a phone |
 | `make verify-lan` | Check app over the LAN listener plus a slow 50 MB download (§3.2, §4.1) |
 | `make verify-postgres` | Run `templates/postgres.yaml` in a restricted namespace, query it, remove it |
+| `make verify-basic-auth` | Check app behind `templates/basic-auth.yaml`: 401 without and with a wrong password, 200 with the right one |
 
 ## 8. Resource budget
 
@@ -393,9 +396,16 @@ deployment raises the minor version while the platform is below 1.0.
   wildcard certificate; Secrets and image pull secrets created by a script; no load balancer in
   front of the VM, whose reserved public IP the DNS records point to.
 - **Open:** database backups (for example a nightly `pg_dump` CronJob to Object Storage, §14 Q4).
+- **Basic auth:** projects copy `templates/basic-auth.yaml` into their cloud overlay
+  (placeholders `PROJECT_NAMESPACE` and `PROJECT_ROUTE`). It is a `SecurityPolicy` on the
+  project's route that reads users from its Secret `<project>-secrets`, key `.htpasswd` (the name
+  Envoy Gateway requires). Envoy accepts only SHA entries (`htpasswd -nbs <user> <password>`,
+  unsalted SHA-1), so passwords are long and random and not reused; HTTPS makes them safe on the
+  wire. `make verify-basic-auth` (also in CI) checks 401 without and with a wrong password and
+  200 with the right one. When a project gets its own accounts, it removes the file and declares
+  the route public instead.
 - **Planned for the cloud phase:** a backup CronJob template next to `templates/postgres.yaml`,
-  and a `SecurityPolicy` template or example (basic auth and OIDC) so every project protects its
-  routes the same way.
+  and an OIDC example when a project needs single sign-on.
 
 ## 11. Migrating the existing projects
 
@@ -430,9 +440,10 @@ Project notes:
 - **chess-coach** (done 2026-12-11, in two steps): one FastAPI process with a Stockfish pool.
   First on SQLite with `Recreate`; then PostgreSQL from `templates/postgres.yaml` (identical to
   the template), the SQLite data imported once, Alembic migrations as a Job before the rollout
-  (§6), review jobs claimed in the database, and rolling updates. Basic auth or OIDC via
-  `SecurityPolicy` before any public deployment; backups come with the cloud phase. Its LLM
-  provider is the Claude API.
+  (§6), review jobs claimed in the database, and rolling updates. In the cloud its route is
+  behind `templates/basic-auth.yaml` (decided 2026-12-11) until its own account system (its SPEC
+  §13) exists; then the SecurityPolicy goes and the route is declared public (§10). Backups come
+  with the cloud phase. Its LLM provider is the Claude API.
 - **homepage**: starts with this structure.
 
 
@@ -469,8 +480,9 @@ name needs an egress proxy or a CNI with DNS-aware policies; deciding that is pa
    maintainer). Each project's `make cloud-secret` reads the values from the developer's password
    manager (or prompts for them, without echoing) and applies `<project>-secrets` through the SSH
    tunnel (context `oci`). No secret value is written to git, to the shell history or to a file
-   outside the git-ignored local one. Known keys so far: chess-coach `llm-api-key` and
-   `postgres-password`; order-ops its two keys (its SPEC). The platform's own secret is the
+   outside the git-ignored local one. `make cloud-secret` is each project's own target;
+   the platform fixes only the conventions here. Known keys so far: chess-coach `llm-api-key`,
+   `postgres-password` and `.htpasswd` (basic auth, §10); order-ops its two keys (its SPEC). The platform's own secret is the
    Cloudflare API token for cert-manager (Q3). Revisit when there is a second maintainer or a
    second cluster.
 3. ~~TLS listener and certificate layout.~~ **Decided:** cert-manager with Let's Encrypt; one

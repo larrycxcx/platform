@@ -47,9 +47,15 @@ BIG_FILE_BYTES = 52428800
 PG_CHECK_NS = platform-pg-check
 PG_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/$(PG_CHECK_NS)/g' -e 's/PROJECT_DB/check_db/g' \
 	templates/postgres.yaml
+# templates/basic-auth.yaml filled in for the check app (make test, make verify-basic-auth).
+BASIC_AUTH_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/platform-check/g' -e 's/PROJECT_ROUTE/web/g' \
+	templates/basic-auth.yaml
+# An htpasswd line in the only format Envoy accepts, user:{SHA}base64(sha1(password)).
+SHA_HTPASSWD = $(PYTHON) -c "import base64, hashlib, sys; \
+	print(sys.argv[1] + ':{SHA}' + base64.b64encode(hashlib.sha1(sys.argv[2].encode()).digest()).decode())"
 
 .PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan \
-	verify-postgres
+	verify-postgres verify-basic-auth
 
 help:
 	@echo "up      - create the k3d cluster, registry and port $(HOST_HTTP_PORT), install the platform layer"
@@ -63,6 +69,7 @@ help:
 	@echo "lan-ca  - where mkcert's root certificate is, to install on a phone"
 	@echo "verify-lan - check app over the LAN listener, plus a slow 50 MB download"
 	@echo "verify-postgres - run templates/postgres.yaml in a restricted namespace, query it, remove it"
+	@echo "verify-basic-auth - check app behind templates/basic-auth.yaml: 401 without, 200 with the password"
 
 # Idempotent: an existing cluster is kept, the platform layer is (re)applied.
 up:
@@ -104,6 +111,32 @@ test:
 	$(PYTHON) -c "import sys, yaml; assert len(list(yaml.safe_load_all(sys.stdin))) == 2" < k8s/lan/off.yaml
 	$(PG_TEMPLATE) | $(CHECK_LAYER) --namespace $(PG_CHECK_NS) --partial
 	@! $(PG_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder in the template."; exit 1; }
+	{ $(CHECK_APP); echo ---; $(BASIC_AUTH_TEMPLATE); } \
+		| $(CHECK_LAYER) --namespace platform-check --cloud
+	@! $(BASIC_AUTH_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder."; exit 1; }
+
+# The basic-auth template in front of the check app. The password is random and never printed;
+# the Secret holds another key too, as a project's Secret does.
+verify-basic-auth: check-deploy
+	@pw=$$($(PYTHON) -c "import secrets; print(secrets.token_urlsafe(24))"); \
+	$(KCTL) -n platform-check create secret generic platform-check-secrets \
+		--from-literal=.htpasswd="$$($(SHA_HTPASSWD) check "$$pw")" --from-literal=other-key=unused \
+		--dry-run=client -o yaml | $(KCTL) apply -f - >/dev/null; \
+	$(BASIC_AUTH_TEMPLATE) | $(KCTL) apply -f -; \
+	url=http://check.localhost:$(HOST_HTTP_PORT)/; resolve=check.localhost:$(HOST_HTTP_PORT):127.0.0.1; \
+	for i in $$(seq 1 30); do \
+		code=$$(curl -s -o /dev/null -w '%{http_code}' --resolve $$resolve $$url); \
+		[ "$$code" = 401 ] && break; sleep 2; \
+	done; \
+	if [ "$$code" != 401 ]; then echo "Without a password: $$code, expected 401."; exit 1; fi; \
+	echo "Without a password: 401."; \
+	code=$$(curl -s -o /dev/null -w '%{http_code}' -u "check:wrong-$$pw" --resolve $$resolve $$url); \
+	if [ "$$code" != 401 ]; then echo "Wrong password: $$code, expected 401."; exit 1; fi; \
+	echo "Wrong password: 401."; \
+	code=$$(curl -s -o /dev/null -w '%{http_code}' -u "check:$$pw" --resolve $$resolve $$url); \
+	if [ "$$code" != 200 ]; then echo "Right password: $$code, expected 200."; exit 1; fi; \
+	echo "Right password: 200."
+	$(KCTL) delete namespace platform-check --wait=false
 
 # The PostgreSQL template on the cluster: a namespace with the restricted Pod Security profile
 # (so the template's security settings are enforced), a random password, one query, then removed.
@@ -124,6 +157,8 @@ verify-postgres:
 # Pushes an image to the local registry and serves it through the gateway at check.localhost,
 # so a passing run proves the registry mirror, the namespace label selector and the route.
 check-deploy:
+	@# A previous check deletes the namespace without waiting; it must be gone before reuse.
+	@$(KCTL) wait --for=delete namespace/platform-check --timeout=180s >/dev/null 2>&1 || true
 	docker pull -q $(CHECK_SOURCE)
 	docker tag $(CHECK_SOURCE) $(CHECK_IMAGE)
 	docker push -q $(CHECK_IMAGE)

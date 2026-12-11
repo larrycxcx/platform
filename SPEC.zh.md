@@ -234,7 +234,9 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
     配置的命名空间里启动它并执行一次查询。
   - 备份用的 CronJob 模板在云上阶段提供。
 - **密钥：** 每个项目一个名为 `<project>-secrets` 的 Secret。它的键名写在项目的 SPEC 里，在所有
-  环境中都相同；只有来源不同（§7）。可以有可选的键（缺少时应用不启用对应功能）。
+  环境中都相同；只有来源不同（§7）。可以有可选的键（缺少时应用不启用对应功能）。按键逐个读取
+  （`secretKeyRef`），不用 `envFrom`，所以不是合法变量名的键，例如 basic auth 用的 `.htpasswd`
+  （§10），也可以放在同一个 Secret 里。
 
 ## 7. 项目仓库的目录结构
 
@@ -279,6 +281,7 @@ deploy/
 | `make lan-ca` | 打印 mkcert 根证书的位置，用来装到手机上 |
 | `make verify-lan` | 通过局域网监听器访问检查应用，再慢速下载 50 MB（§3.2、§4.1） |
 | `make verify-postgres` | 在 restricted 命名空间里运行 `templates/postgres.yaml`，查询一次后删除 |
+| `make verify-basic-auth` | 给检查应用加上 `templates/basic-auth.yaml`：没有密码和密码错误时 401，密码正确时 200 |
 
 ## 8. 资源预算
 
@@ -358,8 +361,14 @@ deploy/
   签发通配证书；Secret 和镜像拉取凭证用脚本创建；虚拟机前面不加负载均衡器，DNS 记录指向虚拟机
   的保留公网 IP。
 - **待定：** 数据库备份（例如每晚用一个 CronJob 执行 `pg_dump`，存到 Object Storage，§14 Q4）。
-- **云上阶段计划提供：** 放在 `templates/postgres.yaml` 旁边的备份 CronJob 模板，以及
-  `SecurityPolicy` 的模板或示例（basic auth 和 OIDC），让各项目用同样的写法保护自己的路由。
+- **Basic auth：** 各项目把 `templates/basic-auth.yaml` 复制到自己的 cloud overlay（占位符
+  `PROJECT_NAMESPACE` 和 `PROJECT_ROUTE`）。它是挂在项目路由上的 `SecurityPolicy`，从项目的 Secret
+  `<project>-secrets` 的 `.htpasswd` 键读取用户（这是 Envoy Gateway 要求的键名）。Envoy 只接受 SHA
+  格式（`htpasswd -nbs <用户> <密码>`，不加盐的 SHA-1），所以密码要长、要随机、不能重复使用；HTTPS
+  保证它在传输中是安全的。`make verify-basic-auth`（CI 里也运行）检查没有密码和密码错误时返回
+  401、密码正确时返回 200。项目有了自己的账号系统后，删掉这个文件，改为声明公开。
+- **云上阶段计划提供：** 放在 `templates/postgres.yaml` 旁边的备份 CronJob 模板；有项目需要单点登录
+  时，再提供 OIDC 示例。
 
 ## 11. 迁移现有项目
 
@@ -392,8 +401,9 @@ deploy/
 - **chess-coach**（2026-12-11 完成，分两步）：一个 FastAPI 进程加一个 Stockfish 进程池。先在
   SQLite 上用 `Recreate`；然后改用 `templates/postgres.yaml` 的 PostgreSQL（和模板一致），把 SQLite
   数据导入一次，在滚动更新之前用 Job 运行 Alembic 迁移（§6），在数据库里认领复盘任务，并改用
-  滚动更新。公开部署之前通过 `SecurityPolicy` 加 basic auth 或 OIDC；备份在云上阶段做。它的
-  LLM 服务商是 Claude API。
+  滚动更新。云上它的路由用 `templates/basic-auth.yaml` 保护（2026-12-11 决定），直到它自己的账号
+  系统（它的 SPEC §13）上线；之后删掉 SecurityPolicy，把路由声明为公开（§10）。备份在云上阶段做。
+  它的 LLM 服务商是 Claude API。
 - **homepage**：一开始就使用本结构。
 
 
@@ -425,8 +435,9 @@ deploy/
 2. ~~云上的 Secret。~~ **已决定：** 用脚本，不用 Sealed Secrets 或 SOPS（只有一个集群、一个
    维护者）。每个项目的 `make cloud-secret` 从开发者的密码管理器读取各个值（或者提示输入，不回显），
    通过 SSH 隧道（context `oci`）创建 `<project>-secrets`。密钥的值不写进 git、不进 shell 历史，
-   除了 git 忽略的本地文件之外也不写进任何文件。目前已知的键：chess-coach 的 `llm-api-key` 和
-   `postgres-password`；order-ops 的两个键（见它的 SPEC）。平台自己的密钥是给 cert-manager 用的
+   除了 git 忽略的本地文件之外也不写进任何文件。`make cloud-secret` 是各项目自己的命令，平台只在
+   这里规定约定。目前已知的键：chess-coach 的 `llm-api-key`、`postgres-password` 和 `.htpasswd`
+   （basic auth，§10）；order-ops 的两个键（见它的 SPEC）。平台自己的密钥是给 cert-manager 用的
    Cloudflare API token（Q3）。等有了第二个维护者或第二个集群时再重新考虑。
 3. ~~TLS 监听器和证书配置。~~ **已决定：** cert-manager 配合 Let's Encrypt；一张通配证书
    `*.lcxwork.com`（加上根域名），通过 DNS-01 签发，用的 Cloudflare API token 只有 `lcxwork.com`

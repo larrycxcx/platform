@@ -44,6 +44,7 @@ flowchart TB
 | `tools/check_app_layer.py` | Checks a project's rendered manifests against SPEC §3.1 and §6 |
 | `tools/lan_ip.py` | Finds this machine's LAN address for `make lan` |
 | `templates/postgres.yaml` | PostgreSQL 16 for projects to copy (SPEC §6) |
+| `templates/basic-auth.yaml` | Basic auth (SecurityPolicy) for a project's cloud route (SPEC §10) |
 
 ## Usage
 
@@ -60,6 +61,7 @@ make lan      # LAN mode on: https://<name>.<ip>.sslip.io:8443 for phones (below
 make verify-lan  # check app over the LAN listener, plus a slow 50 MB download
 make lan-off  # LAN mode off
 make verify-postgres  # run templates/postgres.yaml in a restricted namespace, query it, remove it
+make verify-basic-auth  # check app behind templates/basic-auth.yaml: 401 without, 200 with the password
 ```
 
 `make up` is idempotent: it keeps an existing cluster and re-applies the platform layer. Settings:

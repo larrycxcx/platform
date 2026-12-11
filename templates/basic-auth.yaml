@@ -1,0 +1,29 @@
+# Basic auth in front of a project's route (platform SPEC §10). Copy it into the project's cloud
+# overlay and fill in the placeholders, for example:
+#
+#   sed -e 's/PROJECT_NAMESPACE/chess-coach/g' -e 's/PROJECT_ROUTE/chess-coach/g' \
+#       platform/templates/basic-auth.yaml > deploy/k8s/overlays/cloud/basic-auth.yaml
+#
+#   PROJECT_NAMESPACE  the project's namespace
+#   PROJECT_ROUTE      the HTTPRoute to protect (one targetRefs entry per route)
+#
+# The users live in the project's Secret PROJECT_NAMESPACE-secrets under the key `.htpasswd`
+# (the name Envoy Gateway requires), one `user:{SHA}hash` line per user, created by the
+# project's `make cloud-secret` like its other keys (SPEC §14 Q2). Envoy accepts only SHA hashes
+# (`htpasswd -nbs <user> <password>`), which are unsalted SHA-1, so passwords must be long and
+# random (for example `openssl rand -base64 24`), never reused. Basic auth is only safe over
+# HTTPS, which the cloud Gateway provides. Remove this file and declare the route public instead
+# once the project has its own accounts.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: basic-auth
+  namespace: PROJECT_NAMESPACE
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: PROJECT_ROUTE
+  basicAuth:
+    users:
+      name: PROJECT_NAMESPACE-secrets  # key .htpasswd

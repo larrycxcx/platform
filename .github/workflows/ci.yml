@@ -31,6 +31,7 @@ jobs:
       - run: make up
       - run: make verify
       - run: make verify-postgres   # templates/postgres.yaml under the restricted profile
+      - run: make verify-basic-auth   # templates/basic-auth.yaml: 401 without, 200 with the password
       - name: LAN mode on, check it with a slow 50 MB download, off again
         run: |
           make lan
