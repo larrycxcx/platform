@@ -288,6 +288,7 @@ deploy/
 | `make cloud-tunnel` | 从 `127.0.0.1:16443` 到虚拟机 Kubernetes API 的 SSH 隧道；使用期间保持运行 |
 | `make cloud-up` | 在 context `oci` 上安装 Envoy Gateway、cert-manager 和 `k8s/overlays/cloud`（可重复运行） |
 | `make cloud-dns-token` | 用隐藏输入把 Cloudflare token 存给 cert-manager（`tools/put_secret.py`） |
+| `make cloud-ghcr-token` | 用隐藏输入把 `ghcr.io` 凭证写进 k3s 的 `registries.yaml`，整个节点通用；会重启 k3s |
 | `make cloud-status` | 云上的证书、Gateway、路由和配额 |
 | `make cloud-verify` | 检查应用 `https://check.lcxwork.com`：HTTPS 返回 200，HTTP 返回 301，未知域名返回 404，然后删除 |
 
@@ -424,7 +425,7 @@ deploy/
   Secret。ClusterIP Service，HTTPRoute 为 `.wasm` 和 `.pck` 下载设置了 `timeouts.request`（§3.2），
   两个副本，每个 CPU limit 为 120m（§8），并用局域网模式（§4.1）在手机上测试，替代了它原来的
   8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。云上（2026-12-11 决定）：它的路由声明为
-  公开（§10）；镜像在 GHCR 上保持私有，使用 `ghcr-pull` 凭证（§14 Q6），因为镜像里以文件形式带着
+  公开（§10）；镜像在 GHCR 上保持私有，用节点上的凭证拉取（§14 Q6），因为镜像里以文件形式带着
   CraftPix 素材。
 - **chess-coach**（2026-12-11 完成，分两步）：一个 FastAPI 进程加一个 Stockfish 进程池。先在
   SQLite 上用 `Recreate`；然后改用 `templates/postgres.yaml` 的 PostgreSQL（和模板一致），把 SQLite
@@ -477,10 +478,12 @@ deploy/
 5. ~~Network Load Balancer。~~ **已决定：** 暂时不加。虚拟机使用保留公网 IP，Cloudflare 的 A 记录
    指向它，k3s 的 ServiceLB 在虚拟机上发布 80 和 443 端口。只有在需要更换虚拟机又不想改 DNS，或者
    要加第二个节点时，才重新考虑。
-6. ~~私有镜像。~~ **已决定：** 私有的 GHCR 镜像包保持私有。每个项目的命名空间里放一个镜像拉取凭证
-   `ghcr-pull`，由第 2 个问题里的同一个脚本创建，用的是只有 `read:packages` 权限的 GitHub
-   classic personal access token（GHCR 不接受 fine-grained token）；项目的 cloud overlay 给自己的
-   Pod 加上 `imagePullSecrets: [{name: ghcr-pull}]`。token 过期后，重新运行脚本就会替换这个凭证。
+6. ~~私有镜像。~~ **已决定：** 私有的 GHCR 镜像包保持私有。节点用一个只有 `read:packages` 权限的
+   GitHub classic personal access token 拉取它们（GHCR 不接受 fine-grained token）；这个 token 由
+   `make cloud-ghcr-token` 写进 k3s 的 `registries.yaml`，作为 `ghcr.io` 的凭证（隐藏输入，文件权限
+   600，会重启 k3s；2026-12-11 由"每个命名空间一个 `ghcr-pull` Secret"改为这个做法）。这样每个
+   命名空间都能拉取，manifests 里不用写 `imagePullSecrets`；只有一个维护者，而且这个 token 本来就
+   能读账号下所有的镜像包，按命名空间分开放并不能多隔离什么。token 过期后，重新运行这个命令。
    也可以把镜像包设成公开，由项目自己决定：chess-coach 的镜像里带有 Stockfish（GPL），公开镜像就
    意味着也要公开对应的源码。
 7. **不保存密钥调用 Claude API（可选）。** Pod 可以不用 `llm-api-key` Secret，而是用自己的

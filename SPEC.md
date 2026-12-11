@@ -314,6 +314,7 @@ Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), 
 | `make cloud-tunnel` | SSH tunnel from `127.0.0.1:16443` to the VM's Kubernetes API; keep it running |
 | `make cloud-up` | Envoy Gateway, cert-manager and `k8s/overlays/cloud` on context `oci` (idempotent) |
 | `make cloud-dns-token` | Store the Cloudflare token for cert-manager from a hidden prompt (`tools/put_secret.py`) |
+| `make cloud-ghcr-token` | Node-wide `ghcr.io` credentials in k3s's `registries.yaml` from a hidden prompt; restarts k3s |
 | `make cloud-status` | Certificate, Gateway, routes and quotas in the cloud |
 | `make cloud-verify` | Check app at `https://check.lcxwork.com`: 200 over HTTPS, 301 over HTTP, 404 for an unknown name, then removed |
 
@@ -465,7 +466,7 @@ Project notes:
   downloads (§3.2), two replicas with a CPU limit of 120m each (§8), and LAN mode (§4.1) for
   phone testing, which replaced its own 8443 port. Its CI exports the game with Godot before
   building the image. For the cloud (decided 2026-12-11): its route is declared public (§10),
-  and its image stays private on GHCR with the `ghcr-pull` secret (§14 Q6), because the image
+  and its image stays private on GHCR, pulled with the node's credentials (§14 Q6), because the image
   bundles the CraftPix assets as files.
 - **chess-coach** (done 2026-12-11, in two steps): one FastAPI process with a Stockfish pool.
   First on SQLite with `Recreate`; then PostgreSQL from `templates/postgres.yaml` (identical to
@@ -525,11 +526,14 @@ name needs an egress proxy or a CNI with DNS-aware policies; deciding that is pa
 5. ~~Network Load Balancer.~~ **Decided:** none for now. The VM gets a reserved public IP, the
    Cloudflare A records point to it, and k3s's ServiceLB publishes ports 80 and 443 on the VM.
    Reconsider only if the VM needs replacing without a DNS change or a second node is added.
-6. ~~Private images.~~ **Decided:** private GHCR packages stay private. Each project's namespace
-   gets an image pull secret `ghcr-pull`, created by the same script as Q2 from a GitHub classic
-   personal access token with only `read:packages` (GHCR does not accept fine-grained tokens), and
-   its cloud overlay adds `imagePullSecrets: [{name: ghcr-pull}]` to its pods. When the token
-   expires, rerunning the script replaces the secret. Making a package public instead is the
+6. ~~Private images.~~ **Decided:** private GHCR packages stay private. The node pulls them with
+   one GitHub classic personal access token with only `read:packages` (GHCR does not accept
+   fine-grained tokens), set as the `ghcr.io` credentials of k3s's `registries.yaml` by
+   `make cloud-ghcr-token` (hidden prompt, file mode 600, restarts k3s; changed on 2026-12-11 from
+   a `ghcr-pull` Secret per namespace). Every namespace can then pull, so manifests carry no
+   `imagePullSecrets`; with one maintainer and a token that reads all of the account's packages
+   anyway, per-namespace secrets would not isolate anything. When the token expires, rerun the
+   target. Making a package public instead is the
    project's choice: chess-coach's image contains Stockfish (GPL), so publishing the image means
    publishing the corresponding source too.
 7. **Claude API without a stored key (optional).** Instead of an `llm-api-key` Secret, a pod could

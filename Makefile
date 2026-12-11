@@ -66,13 +66,15 @@ CLOUD_API_PORT ?= 16443
 CLOUD_SSH = ssh $(if $(CLOUD_KEY),-i $(CLOUD_KEY)) -o BatchMode=yes $(CLOUD_USER)@$(CLOUD_HOST)
 CLOUD_KCTL = $(KUBECTL) --context $(CLOUD_CONTEXT)
 CLOUD_DOMAIN = lcxwork.com
+# The GitHub account whose classic token (read:packages) the node pulls private images with.
+GHCR_USER ?= larrycxcx
 CERT_MANAGER_VERSION ?= v1.21.3
 # curl on Windows (Schannel) fails when it cannot reach a revocation list; elsewhere it is ignored.
 CURL_TLS = $(if $(filter Windows_NT,$(OS)),--ssl-no-revoke)
 
 .PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan \
 	verify-postgres verify-basic-auth cloud-host cloud-reboot cloud-kubeconfig cloud-tunnel \
-	cloud-up cloud-dns-token cloud-status cloud-verify
+	cloud-up cloud-dns-token cloud-ghcr-token cloud-status cloud-verify
 
 help:
 	@echo "up      - create the k3d cluster, registry and port $(HOST_HTTP_PORT), install the platform layer"
@@ -93,6 +95,7 @@ help:
 	@echo "cloud-tunnel - forward 127.0.0.1:$(CLOUD_API_PORT) to the VM's Kubernetes API; keep it running"
 	@echo "cloud-up - Envoy Gateway, cert-manager and the cloud overlay on context $(CLOUD_CONTEXT) (idempotent)"
 	@echo "cloud-dns-token - store the Cloudflare DNS token for cert-manager (hidden prompt)"
+	@echo "cloud-ghcr-token - node-wide ghcr.io credentials for private images (hidden prompt, restarts k3s)"
 	@echo "cloud-status - certificate, gateway listeners and routes in the cloud"
 	@echo "cloud-verify - check app at https://check.$(CLOUD_DOMAIN): 200 over HTTPS, 301 over HTTP, then removed"
 
@@ -316,6 +319,11 @@ cloud-up:
 cloud-dns-token:
 	$(PYTHON) tools/put_secret.py --context $(CLOUD_CONTEXT) --namespace cert-manager \
 		--name cloudflare-api-token --key api-token
+
+# SPEC §14 Q6: one read:packages token on the node serves every namespace.
+cloud-ghcr-token:
+	$(PYTHON) tools/cloud_ghcr_auth.py --host $(CLOUD_HOST) --ssh-user $(CLOUD_USER) \
+		--key "$(CLOUD_KEY)" --user $(GHCR_USER)
 
 cloud-status:
 	$(CLOUD_KCTL) get nodes
