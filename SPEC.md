@@ -375,9 +375,10 @@ deployment raises the minor version while the platform is below 1.0.
   for this phase.
 - A project without its own accounts must not go public without a `SecurityPolicy` (basic auth or
   OIDC) on its routes (§3.1).
-- **Open:** domain name, TLS layout (§3.2), cloud Secrets (§7), image pull secrets for private
-  images, database backups (for example a nightly `pg_dump` CronJob to Object Storage), and
-  whether to put an Oracle Network Load Balancer in front of the VM (§14).
+- **Decided** (§14): domain `lcxwork.com` on Cloudflare DNS; TLS by cert-manager with a DNS-01
+  wildcard certificate; Secrets and image pull secrets created by a script; no load balancer in
+  front of the VM, whose reserved public IP the DNS records point to.
+- **Open:** database backups (for example a nightly `pg_dump` CronJob to Object Storage, §14 Q4).
 - **Planned for the cloud phase:** a backup CronJob template next to `templates/postgres.yaml`,
   and a `SecurityPolicy` template or example (basic auth and OIDC) so every project protects its
   routes the same way.
@@ -448,19 +449,31 @@ name needs an egress proxy or a CNI with DNS-aware policies; deciding that is pa
 ## 14. Open questions
 
 1. ~~Domain name.~~ **Decided:** `lcxwork.com`, DNS on Cloudflare (§4).
-2. Cloud Secrets: script from a password manager, Sealed Secrets, or SOPS. Known keys so far:
-   chess-coach `llm-api-key` and `postgres-password`; order-ops its two keys (its SPEC).
-3. TLS listener and certificate layout in the cloud. Proposal: cert-manager with Let's
-   Encrypt, a DNS-01 wildcard certificate `*.lcxwork.com` through the Cloudflare API, one HTTPS
-   listener on Gateway `public`, HTTP redirected to HTTPS; Cloudflare records "DNS only" (not
-   proxied), so TLS ends at Envoy and §3.2's pass-through rule holds.
+2. ~~Cloud Secrets.~~ **Decided:** a script, not Sealed Secrets or SOPS (one cluster, one
+   maintainer). Each project's `make cloud-secret` reads the values from the developer's password
+   manager (or prompts for them, without echoing) and applies `<project>-secrets` through the SSH
+   tunnel (context `oci`). No secret value is written to git, to the shell history or to a file
+   outside the git-ignored local one. Known keys so far: chess-coach `llm-api-key` and
+   `postgres-password`; order-ops its two keys (its SPEC). The platform's own secret is the
+   Cloudflare API token for cert-manager (Q3). Revisit when there is a second maintainer or a
+   second cluster.
+3. ~~TLS listener and certificate layout.~~ **Decided:** cert-manager with Let's Encrypt; one
+   wildcard certificate `*.lcxwork.com` plus the apex, issued through DNS-01 with a Cloudflare API
+   token limited to Zone → DNS → Edit on `lcxwork.com`; one HTTPS listener on Gateway `public`
+   using it, and the HTTP listener redirecting to HTTPS. Cloudflare records are "DNS only" (not
+   proxied), so TLS ends at Envoy and §3.2's pass-through rule holds; a new project needs only its
+   DNS record, no new certificate.
 4. Database backups and where they are stored.
-5. Whether to put a Network Load Balancer in front of the VM.
-6. **Private images.** Project repositories are private, so their GHCR packages are private by
-   default, and the cloud cluster needs an image pull secret in each namespace. How it is created
-   and rotated (a GitHub token with `read:packages` only) is decided with question 2. Making a
-   package public instead is the project's choice: chess-coach's image contains Stockfish (GPL),
-   so publishing the image means publishing the corresponding source too.
+5. ~~Network Load Balancer.~~ **Decided:** none for now. The VM gets a reserved public IP, the
+   Cloudflare A records point to it, and k3s's ServiceLB publishes ports 80 and 443 on the VM.
+   Reconsider only if the VM needs replacing without a DNS change or a second node is added.
+6. ~~Private images.~~ **Decided:** private GHCR packages stay private. Each project's namespace
+   gets an image pull secret `ghcr-pull`, created by the same script as Q2 from a GitHub classic
+   personal access token with only `read:packages` (GHCR does not accept fine-grained tokens), and
+   its cloud overlay adds `imagePullSecrets: [{name: ghcr-pull}]` to its pods. When the token
+   expires, rerunning the script replaces the secret. Making a package public instead is the
+   project's choice: chess-coach's image contains Stockfish (GPL), so publishing the image means
+   publishing the corresponding source too.
 7. **Claude API without a stored key (optional).** Instead of an `llm-api-key` Secret, a pod could
    exchange its Kubernetes ServiceAccount token for a short-lived Claude API token (identity
    federation). k3s's token issuer is only reachable inside the cluster, so the cluster's public

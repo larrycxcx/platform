@@ -341,9 +341,10 @@ deploy/
   OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
 - 没有自己账号功能的项目，在路由上没有 `SecurityPolicy`（basic auth 或 OIDC，§3.1）之前不能
   公开。
-- **待定：** 域名、TLS 配置（§3.2）、云上的 Secret（§7）、私有镜像的拉取凭证、数据库备份（例如每晚
-  用一个 CronJob 执行 `pg_dump`，存到 Object Storage），以及是否在虚拟机前面加一个 Oracle Network
-  Load Balancer（§14）。
+- **已决定**（§14）：域名 `lcxwork.com`，DNS 托管在 Cloudflare；TLS 由 cert-manager 用 DNS-01
+  签发通配证书；Secret 和镜像拉取凭证用脚本创建；虚拟机前面不加负载均衡器，DNS 记录指向虚拟机
+  的保留公网 IP。
+- **待定：** 数据库备份（例如每晚用一个 CronJob 执行 `pg_dump`，存到 Object Storage，§14 Q4）。
 - **云上阶段计划提供：** 放在 `templates/postgres.yaml` 旁边的备份 CronJob 模板，以及
   `SecurityPolicy` 的模板或示例（basic auth 和 OIDC），让各项目用同样的写法保护自己的路由。
 
@@ -406,18 +407,27 @@ deploy/
 ## 14. 待定问题
 
 1. ~~域名。~~ **已决定：** `lcxwork.com`，DNS 托管在 Cloudflare（§4）。
-2. 云上的 Secret：用脚本从密码管理器创建、Sealed Secrets，还是 SOPS。目前已知的键：chess-coach
-   的 `llm-api-key` 和 `postgres-password`；order-ops 的两个键（见它的 SPEC）。
-3. 云上的 TLS 监听器和证书配置。提议：cert-manager 配合 Let's Encrypt，通过 Cloudflare API 用
-   DNS-01 签发通配证书 `*.lcxwork.com`，Gateway `public` 上一个 HTTPS 监听器，HTTP 跳转到 HTTPS；
-   Cloudflare 的记录设为 "DNS only"（不走代理），让 TLS 在 Envoy 终止，§3.2 的原样透传规则
-   继续成立。
+2. ~~云上的 Secret。~~ **已决定：** 用脚本，不用 Sealed Secrets 或 SOPS（只有一个集群、一个
+   维护者）。每个项目的 `make cloud-secret` 从开发者的密码管理器读取各个值（或者提示输入，不回显），
+   通过 SSH 隧道（context `oci`）创建 `<project>-secrets`。密钥的值不写进 git、不进 shell 历史，
+   除了 git 忽略的本地文件之外也不写进任何文件。目前已知的键：chess-coach 的 `llm-api-key` 和
+   `postgres-password`；order-ops 的两个键（见它的 SPEC）。平台自己的密钥是给 cert-manager 用的
+   Cloudflare API token（Q3）。等有了第二个维护者或第二个集群时再重新考虑。
+3. ~~TLS 监听器和证书配置。~~ **已决定：** cert-manager 配合 Let's Encrypt；一张通配证书
+   `*.lcxwork.com`（加上根域名），通过 DNS-01 签发，用的 Cloudflare API token 只有 `lcxwork.com`
+   的 Zone → DNS → Edit 权限；Gateway `public` 上一个使用这张证书的 HTTPS 监听器，HTTP 监听器跳转到
+   HTTPS。Cloudflare 的记录设为 "DNS only"（不走代理），让 TLS 在 Envoy 终止，§3.2 的原样透传规则
+   继续成立；新项目只需要加一条 DNS 记录，不用再签证书。
 4. 数据库备份，以及备份存在哪里。
-5. 是否在虚拟机前面加一个 Network Load Balancer。
-6. **私有镜像。** 各项目的仓库是私有的，所以它们在 GHCR 上的镜像包默认也是私有的，云上集群需要
-   在每个命名空间里放一个镜像拉取凭证（image pull secret）。它怎么创建和轮换（用只有
-   `read:packages` 权限的 GitHub token），和第 2 个问题一起决定。也可以把镜像包设成公开，由项目
-   自己决定：chess-coach 的镜像里带有 Stockfish（GPL），公开镜像就意味着也要公开对应的源码。
+5. ~~Network Load Balancer。~~ **已决定：** 暂时不加。虚拟机使用保留公网 IP，Cloudflare 的 A 记录
+   指向它，k3s 的 ServiceLB 在虚拟机上发布 80 和 443 端口。只有在需要更换虚拟机又不想改 DNS，或者
+   要加第二个节点时，才重新考虑。
+6. ~~私有镜像。~~ **已决定：** 私有的 GHCR 镜像包保持私有。每个项目的命名空间里放一个镜像拉取凭证
+   `ghcr-pull`，由第 2 个问题里的同一个脚本创建，用的是只有 `read:packages` 权限的 GitHub
+   classic personal access token（GHCR 不接受 fine-grained token）；项目的 cloud overlay 给自己的
+   Pod 加上 `imagePullSecrets: [{name: ghcr-pull}]`。token 过期后，重新运行脚本就会替换这个凭证。
+   也可以把镜像包设成公开，由项目自己决定：chess-coach 的镜像里带有 Stockfish（GPL），公开镜像就
+   意味着也要公开对应的源码。
 7. **不保存密钥调用 Claude API（可选）。** Pod 可以不用 `llm-api-key` Secret，而是用自己的
    Kubernetes ServiceAccount 令牌换取短期的 Claude API 令牌（身份联合）。k3s 的令牌签发地址只在
    集群内部可达，所以要把集群的公钥手动登记到 Claude Console 里。这是整个集群层面的设置；做不做在
