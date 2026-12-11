@@ -190,8 +190,10 @@ network, off by default:
 
 ## 5. Images
 
-- Every image is built for `linux/amd64` and `linux/arm64` (`docker buildx`), because the cloud
-  node is arm64 and developer machines are mostly amd64.
+- Local and CI images are built for the machine that builds them. The cloud image is built for
+  `linux/arm64` only, natively on an arm64 runner, and published to GHCR by CI's `publish` job
+  (§9): the cloud node is the only consumer of GHCR, and it is arm64. Developer machines never
+  push to GHCR and need no write token (decided 2026-12-11).
 - Tag: the git short SHA, plus `-dirty-<epoch>` when the working tree has uncommitted changes.
   Never `latest`, never a fixed tag such as `local` or `dev` in a deployed manifest: a tag that does
   not change does not trigger a rollout. (A project may keep a placeholder tag in its overlay that
@@ -202,7 +204,7 @@ network, off by default:
   |---|---|---|
   | Local | `localhost:5005` (registry container `apps-registry`, created by `make up`) | `docker push localhost:5005/<image>:<tag>`; the node pulls the same reference through a registry mirror |
   | CI | the same, in the CI cluster made by `make up` | as locally |
-  | Cloud | GHCR (`ghcr.io/<owner>/<image>`) | pulled directly if the package is public, with an image pull secret if it is private |
+  | Cloud | GHCR (`ghcr.io/<owner>/<image>`) | published by CI (§9 `publish`), tag = the commit's short SHA; the node pulls private packages with its own credentials (§14 Q6) |
 
   The image reference in manifests is `${REGISTRY}/<image>:<tag>`, filled in by the overlay or
   the deploy command. `k3d image import` is the fallback if the registry causes problems.
@@ -285,13 +287,17 @@ deploy/
 | Target | What it does |
 |---|---|
 | `make image` | Build the image for the current machine (with any build steps before it), tagged as in §5 |
-| `make image-multiarch` | Build amd64 and arm64 and push to `REGISTRY` |
 | `make deploy` | Build, push to `REGISTRY`, run migrations (§6), apply the overlay with the new tag, wait for the rollout; add the LAN hostname if the project opted in (§4.1) |
 | `make undeploy` | Delete the project's namespace (and with it the project's data) |
 | `make status` | Pods, routes and recent events of the project's namespace |
 
 Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), `OVERLAY`
 (`local`). Projects may add their own targets (for example `make deploy-seed`).
+
+With `OVERLAY=cloud`, `make deploy` does not build or push: it deploys
+`ghcr.io/<owner>/<image>:<short SHA of HEAD>`, which CI published. It refuses a working tree with
+uncommitted changes and a HEAD that is not on `origin/main`, since CI has published no image for
+those.
 
 ### 7.2 Make targets of this repository
 
@@ -370,6 +376,11 @@ Each project's pipeline has:
    start the container once. Projects with architecture-specific code add a check that proves it
    works (chess-coach: a fixed `stockfish bench` whose node count must equal the amd64 build's).
    Running the full deploy-smoke on arm64 is optional.
+4. **publish**: only on a push to `main`, after the jobs above pass. On `ubuntu-24.04-arm`, build
+   the arm64 image and push `ghcr.io/<owner>/<image>:<short SHA>` with the workflow's own
+   `GITHUB_TOKEN` (`permissions: packages: write`); no personal token. The package stays private
+   unless the project decides otherwise (§14 Q6). The arm64 job may build once and let publish
+   push that build.
 
 This repository is public (it contains no secrets), so project pipelines can check it out at a tag
 without a token. Tags follow `v<major>.<minor>.<patch>`; a change that breaks a project's
@@ -404,7 +415,8 @@ deployment raises the minor version while the platform is below 1.0.
   The Cloudflare token is the Secret `cert-manager/cloudflare-api-token`, set with
   `make cloud-dns-token`. DNS: A records for `lcxwork.com` and `*.lcxwork.com` to the reserved IP,
   DNS only. `make cloud-verify` checks it all from the internet with `check-cloud/`.
-- Projects deploy with the same targets using `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`.
+- Projects deploy with the same targets using `CONTEXT=oci OVERLAY=cloud`, from a pushed commit
+  whose image CI has published (§5, §9).
 - Apps that need their public address (sign-in callbacks) get it from their cloud overlay, for
   example `https://chess.<domain>`. OAuth providers accept only HTTPS callbacks, so sign-in waits
   for this phase.
@@ -424,7 +436,7 @@ deployment raises the minor version while the platform is below 1.0.
   routes that have neither; a `BackendTrafficPolicy` (for example a rate limit) does not count as
   protection but is a good addition to a public route.
 - **Decided** (§14): domain `lcxwork.com` on Cloudflare DNS; TLS by cert-manager with a DNS-01
-  wildcard certificate; Secrets and image pull secrets created by a script; no load balancer in
+  wildcard certificate; Secrets created by a script, GHCR credentials on the node; no load balancer in
   front of the VM, whose reserved public IP the DNS records point to.
 - **Open:** database backups (for example a nightly `pg_dump` CronJob to Object Storage, §14 Q4).
 - **Basic auth:** projects copy `templates/basic-auth.yaml` into their cloud overlay
@@ -492,8 +504,8 @@ Project notes:
 4. **Remaining projects**: zonebreaker (done), chess-coach (done, on PostgreSQL from
    `templates/postgres.yaml` of `v0.3.0`), then homepage.
 5. **Cloud**: k3s on the A1 VM (done), cloud overlay of the platform with HTTPS and
-   cert-manager (done), the basic-auth template (done, `v0.5.0`), Secrets and image pull secrets,
-   the backup CronJob template, first public deployment.
+   cert-manager (done), the basic-auth template (done, `v0.5.0`), GHCR credentials on the node
+   (done), images published by CI, Secrets, the backup CronJob template, first public deployment.
 
 ## 13. Later
 

@@ -172,8 +172,9 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
 
 ## 5. 镜像
 
-- 每个镜像都构建 `linux/amd64` 和 `linux/arm64` 两种（`docker buildx`），因为云上节点是 arm64，
-  而开发者电脑大多是 amd64。
+- 本地和 CI 的镜像按构建它的机器的架构构建。云上的镜像只构建 `linux/arm64`，在 arm64 runner 上
+  原生构建，由 CI 的 `publish` 任务发布到 GHCR（§9）：GHCR 上的镜像只有云上节点使用，而它是
+  arm64。开发者电脑从不向 GHCR 推送，也不需要有写权限的 token（2026-12-11 决定）。
 - Tag：git 短 SHA；工作区有未提交的修改时，加上 `-dirty-<时间戳>`。部署的 manifests 里从不使用
   `latest`，也不使用 `local`、`dev` 这类固定 tag：tag 不变就不会触发滚动更新。（项目可以在
   overlay 里保留一个占位 tag，由 `make deploy` 在部署前替换掉，order-ops 就是这样做的。）每个
@@ -184,7 +185,7 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
   |---|---|---|
   | 本地 | `localhost:5005`（镜像仓库容器 `apps-registry`，由 `make up` 创建） | `docker push localhost:5005/<镜像>:<tag>`；节点通过镜像仓库的 mirror 配置拉取同一个地址 |
   | CI | 同上，在 `make up` 创建的 CI 集群里 | 和本地一样 |
-  | 云 | GHCR（`ghcr.io/<owner>/<镜像>`） | 镜像包公开时直接拉取；私有时使用镜像拉取凭证（image pull secret） |
+  | 云 | GHCR（`ghcr.io/<owner>/<镜像>`） | 由 CI 发布（§9 `publish`），tag 是该 commit 的短 SHA；私有镜像包由节点用自己的凭证拉取（§14 Q6） |
 
   manifests 里的镜像地址是 `${REGISTRY}/<镜像>:<tag>`，由 overlay 或部署命令填入。如果镜像仓库
   出问题，退回使用 `k3d image import`。
@@ -259,13 +260,16 @@ deploy/
 | 命令 | 作用 |
 |---|---|
 | `make image` | 为当前机器构建镜像（包括构建前的步骤），tag 按 §5 |
-| `make image-multiarch` | 构建 amd64 和 arm64，并推送到 `REGISTRY` |
 | `make deploy` | 构建、推送到 `REGISTRY`、运行数据库迁移（§6）、用新 tag 部署 overlay、等待发布完成；项目加入了局域网模式时加上局域网域名（§4.1） |
 | `make undeploy` | 删除项目的命名空间（项目的数据也随之删除） |
 | `make status` | 项目命名空间里的 Pod、路由和最近的事件 |
 
 变量及默认值：`CONTEXT`（`k3d-apps`）、`REGISTRY`（`localhost:5005`）、`OVERLAY`（`local`）。
 项目可以增加自己的命令（例如 `make deploy-seed`）。
+
+`OVERLAY=cloud` 时，`make deploy` 不构建也不推送：它部署 CI 已经发布的
+`ghcr.io/<owner>/<镜像>:<HEAD 的短 SHA>`。工作区有未提交的修改，或者 HEAD 不在 `origin/main` 上
+时，它会拒绝部署，因为 CI 没有为这样的版本发布镜像。
 
 ### 7.2 本仓库的 make 命令
 
@@ -338,6 +342,10 @@ deploy/
    可以使用，计入套餐的免费分钟数）上构建 arm64 镜像，并启动容器一次。有架构相关代码的项目再加
    一项能证明它正常工作的检查（chess-coach：用固定参数运行 `stockfish bench`，节点数必须和 amd64
    版本相同）。在 arm64 上跑完整的 deploy-smoke 是可选的。
+4. **publish**：只在推送到 `main`、并且上面的任务都通过后运行。在 `ubuntu-24.04-arm` 上构建 arm64
+   镜像，用工作流自带的 `GITHUB_TOKEN`（`permissions: packages: write`）推送
+   `ghcr.io/<owner>/<镜像>:<短 SHA>`，不用个人 token。镜像包保持私有，除非项目另有决定（§14 Q6）。
+   也可以由 arm64 任务构建一次，publish 任务推送那次构建的结果。
 
 本仓库公开（里面没有任何密钥），这样各项目的流水线不需要 token 就能按 tag 检出它。tag 格式为
 `v<主版本>.<次版本>.<修订号>`；平台在 1.0 之前，会让项目部署失败的修改要升次版本号。
@@ -369,7 +377,8 @@ deploy/
   `https` 上，`http` 会拒绝它们。Cloudflare token 存在 Secret `cert-manager/cloudflare-api-token`，
   用 `make cloud-dns-token` 设置。DNS：`lcxwork.com` 和 `*.lcxwork.com` 的 A 记录指向保留 IP，
   设为 DNS only。`make cloud-verify` 用 `check-cloud/` 从公网检查以上全部内容。
-- 各项目用相同的命令部署，加上 `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`。
+- 各项目用相同的命令部署，加上 `CONTEXT=oci OVERLAY=cloud`；部署的 commit 要已经推送，并且 CI
+  已经发布了它的镜像（§5、§9）。
 - 需要知道自己公开地址的应用（登录回调），从 cloud overlay 里获得，例如 `https://chess.<域名>`。
   OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
 - **每个公开路由要么有保护，要么声明公开。** cloud overlay 里的每个 HTTPRoute，要么是某个
@@ -387,7 +396,7 @@ deploy/
   `SecurityPolicy`。`check_app_layer.py --cloud` 会拒绝两者都没有的路由；`BackendTrafficPolicy`
   （例如限流）不算保护，但很适合加在公开路由上。
 - **已决定**（§14）：域名 `lcxwork.com`，DNS 托管在 Cloudflare；TLS 由 cert-manager 用 DNS-01
-  签发通配证书；Secret 和镜像拉取凭证用脚本创建；虚拟机前面不加负载均衡器，DNS 记录指向虚拟机
+  签发通配证书；Secret 用脚本创建，GHCR 凭证放在节点上；虚拟机前面不加负载均衡器，DNS 记录指向虚拟机
   的保留公网 IP。
 - **待定：** 数据库备份（例如每晚用一个 CronJob 执行 `pg_dump`，存到 Object Storage，§14 Q4）。
 - **Basic auth：** 各项目把 `templates/basic-auth.yaml` 复制到自己的 cloud overlay（占位符
@@ -448,7 +457,7 @@ deploy/
 4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（已完成，使用 `v0.3.0` 的
    `templates/postgres.yaml` 运行 PostgreSQL），然后是 homepage。
 5. **云**：A1 虚拟机上的 k3s（已完成）、带 HTTPS 和 cert-manager 的平台层云上 overlay（已完成）、
-   basic auth 模板（已完成，`v0.5.0`）、Secret 和镜像拉取凭证、备份 CronJob 模板，以及第一次公开
+   basic auth 模板（已完成，`v0.5.0`）、节点上的 GHCR 凭证（已完成）、由 CI 发布的镜像、Secret、备份 CronJob 模板，以及第一次公开
    部署。
 
 ## 13. 以后
