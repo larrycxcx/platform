@@ -64,9 +64,15 @@ CLOUD_KEY ?= $$HOME/.ssh/oci_apps
 CLOUD_CONTEXT ?= oci
 CLOUD_API_PORT ?= 16443
 CLOUD_SSH = ssh $(if $(CLOUD_KEY),-i $(CLOUD_KEY)) -o BatchMode=yes $(CLOUD_USER)@$(CLOUD_HOST)
+CLOUD_KCTL = $(KUBECTL) --context $(CLOUD_CONTEXT)
+CLOUD_DOMAIN = lcxwork.com
+CERT_MANAGER_VERSION ?= v1.21.3
+# curl on Windows (Schannel) fails when it cannot reach a revocation list; elsewhere it is ignored.
+CURL_TLS = $(if $(filter Windows_NT,$(OS)),--ssl-no-revoke)
 
 .PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan \
-	verify-postgres verify-basic-auth cloud-host cloud-reboot cloud-kubeconfig cloud-tunnel
+	verify-postgres verify-basic-auth cloud-host cloud-reboot cloud-kubeconfig cloud-tunnel \
+	cloud-up cloud-dns-token cloud-status cloud-verify
 
 help:
 	@echo "up      - create the k3d cluster, registry and port $(HOST_HTTP_PORT), install the platform layer"
@@ -85,6 +91,10 @@ help:
 	@echo "cloud-reboot - reboot the cloud VM and wait until k3s is ready again"
 	@echo "cloud-kubeconfig - add context $(CLOUD_CONTEXT) (through the tunnel) to your kubeconfig"
 	@echo "cloud-tunnel - forward 127.0.0.1:$(CLOUD_API_PORT) to the VM's Kubernetes API; keep it running"
+	@echo "cloud-up - Envoy Gateway, cert-manager and the cloud overlay on context $(CLOUD_CONTEXT) (idempotent)"
+	@echo "cloud-dns-token - store the Cloudflare DNS token for cert-manager (hidden prompt)"
+	@echo "cloud-status - certificate, gateway listeners and routes in the cloud"
+	@echo "cloud-verify - check app at https://check.$(CLOUD_DOMAIN): 200 over HTTPS, 301 over HTTP, then removed"
 
 # Idempotent: an existing cluster is kept, the platform layer is (re)applied.
 up:
@@ -129,6 +139,9 @@ test:
 	{ $(CHECK_APP); echo ---; $(BASIC_AUTH_TEMPLATE); } \
 		| $(CHECK_LAYER) --namespace platform-check --cloud
 	@! $(BASIC_AUTH_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder."; exit 1; }
+	$(KUBECTL) kustomize check-cloud | $(CHECK_LAYER) --namespace platform-check --cloud
+	@$(KUBECTL) kustomize k8s/overlays/cloud | grep -q 'sectionName: http$$' \
+		|| { echo "Cloud redirect route not attached to the http listener."; exit 1; }
 
 # The basic-auth template in front of the check app. The password is random and never printed;
 # the Secret holds another key too, as a project's Secret does.
@@ -283,3 +296,49 @@ cloud-tunnel:
 	@echo "Forwarding 127.0.0.1:$(CLOUD_API_PORT) to the VM's 6443; Ctrl-C to stop."
 	ssh $(if $(CLOUD_KEY),-i $(CLOUD_KEY)) -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
 		-L 127.0.0.1:$(CLOUD_API_PORT):127.0.0.1:6443 $(CLOUD_USER)@$(CLOUD_HOST)
+
+# The platform layer in the cloud: the same Envoy Gateway as `make up`, cert-manager, and the cloud
+# overlay (HTTPS listener, redirect, wildcard certificate). The certificate is issued once the
+# Cloudflare token is stored (`make cloud-dns-token`); until then the https listener has no cert.
+cloud-up:
+	$(CLOUD_KCTL) apply --server-side --force-conflicts \
+		-f https://github.com/envoyproxy/gateway/releases/download/$(ENVOY_GATEWAY_VERSION)/install.yaml
+	$(CLOUD_KCTL) apply --server-side --force-conflicts \
+		-f https://github.com/cert-manager/cert-manager/releases/download/$(CERT_MANAGER_VERSION)/cert-manager.yaml
+	$(CLOUD_KCTL) -n envoy-gateway-system wait --for=condition=Available deployment/envoy-gateway --timeout=300s
+	$(CLOUD_KCTL) -n cert-manager wait --for=condition=Available deployment --all --timeout=300s
+	$(KUBECTL) kustomize k8s/overlays/cloud \
+		| $(CLOUD_KCTL) apply --server-side --force-conflicts --field-manager=platform -f -
+	$(CLOUD_KCTL) -n gateway wait --for=condition=Programmed gateway/public --timeout=300s
+	@echo "Platform ready on context $(CLOUD_CONTEXT): https://<name>.$(CLOUD_DOMAIN)"
+
+# Typed at a hidden prompt and handed to kubectl on stdin; never in a file or on the screen.
+cloud-dns-token:
+	$(PYTHON) tools/put_secret.py --context $(CLOUD_CONTEXT) --namespace cert-manager \
+		--name cloudflare-api-token --key api-token
+
+cloud-status:
+	$(CLOUD_KCTL) get nodes
+	$(CLOUD_KCTL) -n gateway get certificate,gateway
+	$(CLOUD_KCTL) get httproute -A
+	$(CLOUD_KCTL) get resourcequota -A
+
+cloud-verify:
+	@$(CLOUD_KCTL) wait --for=delete namespace/platform-check --timeout=180s >/dev/null 2>&1 || true
+	$(CLOUD_KCTL) -n gateway wait --for=condition=Ready certificate/lcxwork --timeout=10s
+	$(KUBECTL) kustomize check-cloud | $(CLOUD_KCTL) apply -f -
+	$(CLOUD_KCTL) -n platform-check rollout status deployment/web --timeout=300s
+	@url=https://check.$(CLOUD_DOMAIN)/; \
+	for i in $$(seq 1 30); do \
+		code=$$(curl -s $(CURL_TLS) -o /dev/null -w '%{http_code}' $$url); \
+		[ "$$code" = 200 ] && break; sleep 2; \
+	done; \
+	if [ "$$code" != 200 ]; then echo "HTTPS: $$code, expected 200."; exit 1; fi; \
+	echo "HTTPS: 200 from $$url, certificate verified by curl."; \
+	redirect=$$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' http://check.$(CLOUD_DOMAIN)/); \
+	if [ "$$redirect" != "301 $$url" ]; then echo "HTTP: '$$redirect', expected '301 $$url'."; exit 1; fi; \
+	echo "HTTP: 301 to $$url."; \
+	code=$$(curl -s $(CURL_TLS) -o /dev/null -w '%{http_code}' https://unknown-host.$(CLOUD_DOMAIN)/); \
+	if [ "$$code" != 404 ]; then echo "Unknown hostname: $$code, expected 404."; exit 1; fi; \
+	echo "Unknown hostname: 404."
+	$(CLOUD_KCTL) delete namespace platform-check --wait=false

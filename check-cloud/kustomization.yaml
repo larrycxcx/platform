@@ -1,0 +1,23 @@
+# The check app in the cloud (`make cloud-verify`): the public nginx image instead of the local
+# registry's copy, and the cloud hostname. It holds no data, so its route is declared public
+# (SPEC §10) and `check_app_layer.py --cloud` accepts it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../check
+images:
+  - name: platform-check
+    newName: docker.io/nginxinc/nginx-unprivileged
+    newTag: 1.27-alpine
+patches:
+  - target:
+      kind: HTTPRoute
+      name: web
+    patch: |-
+      - op: replace
+        path: /spec/hostnames
+        value: ["check.lcxwork.com"]
+      - op: add
+        path: /metadata/annotations
+        value:
+          platform.lcxwork.com/public: "platform check page, static, removed after the check"

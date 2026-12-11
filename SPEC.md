@@ -312,6 +312,10 @@ Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), 
 | `make cloud-reboot` | Reboot the cloud VM and wait until its node is Ready |
 | `make cloud-kubeconfig` | Add context `oci` (API through the tunnel) to the developer's kubeconfig |
 | `make cloud-tunnel` | SSH tunnel from `127.0.0.1:16443` to the VM's Kubernetes API; keep it running |
+| `make cloud-up` | Envoy Gateway, cert-manager and `k8s/overlays/cloud` on context `oci` (idempotent) |
+| `make cloud-dns-token` | Store the Cloudflare token for cert-manager from a hidden prompt (`tools/put_secret.py`) |
+| `make cloud-status` | Certificate, Gateway, routes and quotas in the cloud |
+| `make cloud-verify` | Check app at `https://check.lcxwork.com`: 200 over HTTPS, 301 over HTTP, 404 for an unknown name, then removed |
 
 ## 8. Resource budget
 
@@ -389,6 +393,16 @@ deployment raises the minor version while the platform is below 1.0.
   final REJECT and removes the FORWARD REJECT, in `/etc/iptables/rules.v4` and in the live table.
 - **Kubernetes API** (6443) is not exposed. `make cloud-tunnel` forwards `127.0.0.1:16443` to it
   over SSH, and `make cloud-kubeconfig` adds context `oci` pointing there.
+- **HTTPS** (done 2026-12-11). `make cloud-up` installs the same Envoy Gateway as locally and
+  cert-manager (`CERT_MANAGER_VERSION`, v1.21.3), then `k8s/overlays/cloud`: ClusterIssuer
+  `letsencrypt` (DNS-01 through Cloudflare, no ACME e-mail), Certificate `gateway/lcxwork` for
+  `lcxwork.com` and `*.lcxwork.com` (ECDSA, Secret `lcxwork-tls`, renewed 30 days before expiry),
+  and Gateway `public` with two listeners: `https` on 443 with that certificate for every project
+  namespace, and `http` on 80 that admits only the redirect route `gateway/https-redirect` (301 to
+  HTTPS). Project routes need no `sectionName`: they attach to `https` and are refused by `http`.
+  The Cloudflare token is the Secret `cert-manager/cloudflare-api-token`, set with
+  `make cloud-dns-token`. DNS: A records for `lcxwork.com` and `*.lcxwork.com` to the reserved IP,
+  DNS only. `make cloud-verify` checks it all from the internet with `check-cloud/`.
 - Projects deploy with the same targets using `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`.
 - Apps that need their public address (sign-in callbacks) get it from their cloud overlay, for
   example `https://chess.<domain>`. OAuth providers accept only HTTPS callbacks, so sign-in waits
@@ -476,9 +490,9 @@ Project notes:
    15 s default), documentation for installing the root CA on Android and iOS.
 4. **Remaining projects**: zonebreaker (done), chess-coach (done, on PostgreSQL from
    `templates/postgres.yaml` of `v0.3.0`), then homepage.
-5. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets
-   and image pull secrets, the backup CronJob and `SecurityPolicy` templates, first public
-   deployment.
+5. **Cloud**: k3s on the A1 VM (done), cloud overlay of the platform with HTTPS and
+   cert-manager (done), the basic-auth template (done, `v0.5.0`), Secrets and image pull secrets,
+   the backup CronJob template, first public deployment.
 
 ## 13. Later
 

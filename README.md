@@ -38,7 +38,8 @@ flowchart TB
 | `k3d/cluster.yaml` | The local cluster: pinned k3s, port 8088, local registry, Traefik disabled |
 | `k8s/base/` | Platform layer: namespace `gateway`, GatewayClass `envoy`, Gateway `public`, ConfigMap `platform-info` |
 | `k8s/overlays/local` | Local and CI clusters (HTTP only) |
-| `k8s/overlays/cloud` | Cloud cluster; HTTPS and certificates come in the cloud phase |
+| `k8s/overlays/cloud` | Cloud cluster: HTTPS listener, HTTP redirect, wildcard certificate for lcxwork.com |
+| `check-cloud/` | The check app for `make cloud-verify`: public image, `check.lcxwork.com` |
 | `k8s/lan/` | LAN mode on and off: the `lan` HTTPS listener and `lanDomain` (SPEC §4.1) |
 | `check/` | A minimal application used by `make verify` and `make verify-lan`, with a 50 MB file |
 | `tools/check_app_layer.py` | Checks a project's rendered manifests against SPEC §3.1 and §6 |
@@ -47,6 +48,7 @@ flowchart TB
 | `templates/basic-auth.yaml` | Basic auth (SecurityPolicy) for a project's cloud route (SPEC §10) |
 | `cloud/host-setup.sh` | Prepares the cloud VM: firewall, updates, k3s (SPEC §10) |
 | `tools/cloud_kubeconfig.py` | Adds the cloud cluster to your kubeconfig as context `oci` |
+| `tools/put_secret.py` | Sets one Secret key from a hidden prompt (the Cloudflare token) |
 
 ## Usage
 
@@ -82,7 +84,14 @@ make cloud-reboot      # after kernel updates: reboot and wait for the node
 make cloud-kubeconfig  # add context "oci" to your kubeconfig (once, or after reinstalling k3s)
 make cloud-tunnel      # 127.0.0.1:16443 -> the VM's 6443; leave it running
 kubectl --context oci get nodes
+make cloud-up          # Envoy Gateway, cert-manager, HTTPS listener and certificate (idempotent)
+make cloud-dns-token   # once: the Cloudflare DNS token for cert-manager, at a hidden prompt
+make cloud-verify      # https://check.lcxwork.com: 200, http 301, unknown name 404, then removed
+make cloud-status      # certificate, gateway, routes, quotas
 ```
+
+Projects need nothing for HTTPS: a route in the cloud overlay with an `*.lcxwork.com` hostname is
+served with the wildcard certificate, and plain HTTP redirects to it.
 
 ### Hostnames on Windows
 

@@ -1,6 +1,38 @@
-# Cloud cluster (SPEC §10, Phase 4). A shell for now: the HTTPS listener, the HTTP-to-HTTPS
-# redirect and cert-manager's issuer are added in the cloud phase.
+# Cloud cluster (SPEC §10). The base plus HTTPS: one wildcard certificate for lcxwork.com from
+# Let's Encrypt (cert-manager, DNS-01 through Cloudflare, SPEC §14 Q3), an HTTPS listener that
+# serves it for every project, and an HTTP listener that only redirects to HTTPS.
+# Requires Envoy Gateway and cert-manager to be installed first; `make cloud-up` does that.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - ../../base
+  - certificate.yaml
+  - redirect.yaml
+patches:
+  - target:
+      kind: Gateway
+      name: public
+    patch: |-
+      # Projects reach the Gateway over HTTPS only: their routes attach to the https listener,
+      # and the http listener accepts just the redirect route of this namespace.
+      - op: replace
+        path: /spec/listeners/0/allowedRoutes
+        value:
+          namespaces:
+            from: Same
+      - op: add
+        path: /spec/listeners/-
+        value:
+          name: https
+          protocol: HTTPS
+          port: 443
+          tls:
+            mode: Terminate
+            certificateRefs:
+              - name: lcxwork-tls
+          allowedRoutes:
+            namespaces:
+              from: Selector
+              selector:
+                matchLabels:
+                  gateway-access: "true"

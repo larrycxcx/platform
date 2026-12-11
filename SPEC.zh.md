@@ -286,6 +286,10 @@ deploy/
 | `make cloud-reboot` | 重启云上虚拟机，等节点重新 Ready |
 | `make cloud-kubeconfig` | 把 context `oci`（经隧道访问 API）加入开发者的 kubeconfig |
 | `make cloud-tunnel` | 从 `127.0.0.1:16443` 到虚拟机 Kubernetes API 的 SSH 隧道；使用期间保持运行 |
+| `make cloud-up` | 在 context `oci` 上安装 Envoy Gateway、cert-manager 和 `k8s/overlays/cloud`（可重复运行） |
+| `make cloud-dns-token` | 用隐藏输入把 Cloudflare token 存给 cert-manager（`tools/put_secret.py`） |
+| `make cloud-status` | 云上的证书、Gateway、路由和配额 |
+| `make cloud-verify` | 检查应用 `https://check.lcxwork.com`：HTTPS 返回 200，HTTP 返回 301，未知域名返回 404，然后删除 |
 
 ## 8. 资源预算
 
@@ -355,6 +359,15 @@ deploy/
   生效的规则都会改。
 - **Kubernetes API**（6443）不对外开放。`make cloud-tunnel` 通过 SSH 把 `127.0.0.1:16443` 转发到
   它，`make cloud-kubeconfig` 加入指向那里的 context `oci`。
+- **HTTPS**（2026-12-11 完成）。`make cloud-up` 安装和本地相同的 Envoy Gateway，以及 cert-manager
+  （`CERT_MANAGER_VERSION`，v1.21.3），然后应用 `k8s/overlays/cloud`：ClusterIssuer `letsencrypt`
+  （通过 Cloudflare 做 DNS-01，ACME 账号不填邮箱）；Certificate `gateway/lcxwork`，覆盖
+  `lcxwork.com` 和 `*.lcxwork.com`（ECDSA，Secret `lcxwork-tls`，到期前 30 天自动续期）；Gateway
+  `public` 有两个监听器：443 上的 `https` 用这张证书，对所有项目命名空间开放；80 上的 `http` 只接受
+  跳转路由 `gateway/https-redirect`（301 到 HTTPS）。项目路由不用写 `sectionName`：它们会挂到
+  `https` 上，`http` 会拒绝它们。Cloudflare token 存在 Secret `cert-manager/cloudflare-api-token`，
+  用 `make cloud-dns-token` 设置。DNS：`lcxwork.com` 和 `*.lcxwork.com` 的 A 记录指向保留 IP，
+  设为 DNS only。`make cloud-verify` 用 `check-cloud/` 从公网检查以上全部内容。
 - 各项目用相同的命令部署，加上 `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`。
 - 需要知道自己公开地址的应用（登录回调），从 cloud overlay 里获得，例如 `https://chess.<域名>`。
   OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
@@ -433,8 +446,9 @@ deploy/
    在 Android 和 iOS 上安装根证书的说明。
 4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（已完成，使用 `v0.3.0` 的
    `templates/postgres.yaml` 运行 PostgreSQL），然后是 homepage。
-5. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret 和镜像拉取
-   凭证、备份 CronJob 和 `SecurityPolicy` 模板，以及第一次公开部署。
+5. **云**：A1 虚拟机上的 k3s（已完成）、带 HTTPS 和 cert-manager 的平台层云上 overlay（已完成）、
+   basic auth 模板（已完成，`v0.5.0`）、Secret 和镜像拉取凭证、备份 CronJob 模板，以及第一次公开
+   部署。
 
 ## 13. 以后
 
