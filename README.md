@@ -43,6 +43,7 @@ flowchart TB
 | `check/` | A minimal application used by `make verify` and `make verify-lan`, with a 50 MB file |
 | `tools/check_app_layer.py` | Checks a project's rendered manifests against SPEC §3.1 and §6 |
 | `tools/lan_ip.py` | Finds this machine's LAN address for `make lan` |
+| `templates/postgres.yaml` | PostgreSQL 16 for projects to copy (SPEC §6) |
 
 ## Usage
 
@@ -58,6 +59,7 @@ make down     # delete the cluster and the registry (all projects in it go too)
 make lan      # LAN mode on: https://<name>.<ip>.sslip.io:8443 for phones (below)
 make verify-lan  # check app over the LAN listener, plus a slow 50 MB download
 make lan-off  # LAN mode off
+make verify-postgres  # run templates/postgres.yaml in a restricted namespace, query it, remove it
 ```
 
 `make up` is idempotent: it keeps an existing cluster and re-applies the platform layer. Settings:
@@ -150,6 +152,18 @@ rules:
 lan=$(kubectl --context k3d-apps -n gateway get configmap platform-info -o jsonpath='{.data.lanDomain}')
 # empty: LAN mode is off, deploy with the local hostname only
 ```
+
+**PostgreSQL.** Copy the template into the project's base, filling in the namespace and the
+database user and name:
+
+```bash
+sed -e 's/PROJECT_NAMESPACE/chess-coach/g' -e 's/PROJECT_DB/chess_coach/g' \
+    platform/templates/postgres.yaml > deploy/k8s/base/postgres.yaml
+```
+
+The database is then `postgres:5432` inside the namespace. Its password is the key
+`postgres-password` of the Secret `<project>-secrets`; resources are 100m / 256Mi requested and
+250m / 512Mi as limits, to be counted in the project's quota (SPEC §6, §8).
 
 ## License
 

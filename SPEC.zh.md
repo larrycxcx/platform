@@ -2,7 +2,9 @@
 
 > 本文是 `SPEC.md` 的中文译本，供阅读参考。以英文版为准。
 
-状态：草稿，第 3 版（2026-12-10）。第 3 版记录已实现的局域网模式（§4.1）和实测的网关超时
+状态：草稿，第 4 版（2026-12-11）。第 4 版加入 PostgreSQL 模板（§6），记录 zonebreaker 和
+chess-coach 已完成迁移（§11），并纳入 chess-coach 对云上阶段提出的问题（§10、§13、§14）。
+第 3 版记录了已实现的局域网模式（§4.1）和实测的网关超时
 （§3.2）。第 2 版纳入了 chess-coach（`docs/platform-requirements.md`）和
 zonebreaker（`deploy/zonebreaker-platform-spec.md`）提出的需求，以及迁移 order-ops 的经验。本文档
 由所有运行在这个平台上的项目共用（目前有 order-ops、zonebreaker、chess-coach，以后还有
@@ -211,11 +213,20 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
 - **存储：** PersistentVolumeClaim（包括 StatefulSet 的 `volumeClaimTemplates` 和临时卷）不写
   `storageClassName`，也不写 `""`，这样就使用集群默认的存储类（现在 k3s 上是 `local-path`，换了
   集群就是别的）。默认存储类由平台决定；`tools/check_app_layer.py` 会拒绝这个字段。
-- **PostgreSQL：** 各项目从本仓库复制 `templates/postgres.yaml`（StatefulSet、headless Service、
-  PVC、`pg_isready` 探针、restricted 安全设置、数据放在卷的子目录里），放进自己的 base。用复制
-  而不是远程 Kustomize base，是为了让项目的 manifests 不联网也能渲染，并且各项目按自己的节奏
-  升级。模板为所有项目固定大版本（`postgres:16`）；大版本升级先在这里做，再到各项目里通过导出和
-  导入完成。备份用的 CronJob 模板在云上阶段提供。
+- **PostgreSQL：** 各项目从本仓库复制 `templates/postgres.yaml`（StatefulSet、名为 `postgres` 的
+  headless Service、PVC、`pg_isready` 探针、restricted 安全设置、数据放在卷的子目录里），放进自己
+  的 base。用复制而不是远程 Kustomize base，是为了让项目的 manifests 不联网也能渲染，并且各项目
+  按自己的节奏升级。
+  - 占位符：`PROJECT_NAMESPACE`（命名空间）和 `PROJECT_DB`（数据库用户名和库名）；模板开头写了
+    替换用的 `sed` 命令。
+  - 密码来自项目的 Secret `<project>-secrets`，键名 `postgres-password`。
+  - 资源：请求 100m / 256Mi，上限 250m / 512Mi。项目可以在自己的副本里调整，以符合配额（§8）。
+    order-ops 的副本早于这个模板（键名 `POSTGRES_PASSWORD`，上限 1 CPU / 1Gi），保持不变。
+  - 模板为所有项目固定大版本（`postgres:16`）；大版本升级先在这里做，再到各项目里通过导出和导入
+    完成。
+  - `make test` 用规则检查工具检查模板；`make verify-postgres`（CI 里也运行）在启用 restricted
+    配置的命名空间里启动它并执行一次查询。
+  - 备份用的 CronJob 模板在云上阶段提供。
 - **密钥：** 每个项目一个名为 `<project>-secrets` 的 Secret。它的键名写在项目的 SPEC 里，在所有
   环境中都相同；只有来源不同（§7）。可以有可选的键（缺少时应用不启用对应功能）。
 
@@ -261,6 +272,7 @@ deploy/
 | `make lan` / `make lan-off` | 打开或关闭局域网模式（§4.1） |
 | `make lan-ca` | 打印 mkcert 根证书的位置，用来装到手机上 |
 | `make verify-lan` | 通过局域网监听器访问检查应用，再慢速下载 50 MB（§3.2、§4.1） |
+| `make verify-postgres` | 在 restricted 命名空间里运行 `templates/postgres.yaml`，查询一次后删除 |
 
 ## 8. 资源预算
 
@@ -319,41 +331,44 @@ deploy/
   OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
 - 没有自己账号功能的项目，在路由上没有 `SecurityPolicy`（basic auth 或 OIDC，§3.1）之前不能
   公开。
-- **待定：** 域名、TLS 配置（§3.2）、云上的 Secret（§7）、数据库备份（例如每晚用一个 CronJob 执行
-  `pg_dump`，存到 Object Storage），以及是否在虚拟机前面加一个 Oracle Network Load Balancer。
+- **待定：** 域名、TLS 配置（§3.2）、云上的 Secret（§7）、私有镜像的拉取凭证、数据库备份（例如每晚
+  用一个 CronJob 执行 `pg_dump`，存到 Object Storage），以及是否在虚拟机前面加一个 Oracle Network
+  Load Balancer（§14）。
+- **云上阶段计划提供：** 放在 `templates/postgres.yaml` 旁边的备份 CronJob 模板，以及
+  `SecurityPolicy` 的模板或示例（basic auth 和 OIDC），让各项目用同样的写法保护自己的路由。
 
 ## 11. 迁移现有项目
 
 每个项目的通用检查清单：
 
-- [ ] 从 manifests 里移除网关相关的部分（Gateway、GatewayClass、EnvoyProxy、NodePort 和
+- [x] 从 manifests 里移除网关相关的部分（Gateway、GatewayClass、EnvoyProxy、NodePort 和
       LoadBalancer 类型的 Service、主机端口、项目自带的 TLS 端口和证书）。
-- [ ] 加上命名空间标签、ResourceQuota 和 LimitRange（§3.1、§8）。
-- [ ] 加上挂到 `gateway/public` 并设置了域名的 HTTPRoute（§4）。
-- [ ] §6 的 Pod 设置，包括 `enableServiceLinks: false`。
-- [ ] 把 overlay 改名为 `local`，并加一个空壳的 `cloud` overlay。
-- [ ] 镜像 tag 按 §5，通过本地镜像仓库部署。
-- [ ] 提供 §7.1 的 make 命令。
-- [ ] 在 CI 里运行 `tools/check_app_layer.py`，按 §9 更新 CI，更新 README。
-- [ ] 删除原来每个项目单独的 kind 集群。
+- [x] 加上命名空间标签、ResourceQuota 和 LimitRange（§3.1、§8）。
+- [x] 加上挂到 `gateway/public` 并设置了域名的 HTTPRoute（§4）。
+- [x] §6 的 Pod 设置，包括 `enableServiceLinks: false`。
+- [x] 把 overlay 改名为 `local`，并加一个空壳的 `cloud` overlay。
+- [x] 镜像 tag 按 §5，通过本地镜像仓库部署。
+- [x] 提供 §7.1 的 make 命令。
+- [x] 在 CI 里运行 `tools/check_app_layer.py`，按 §9 更新 CI，更新 README。
+- [x] 删除原来每个项目单独的 kind 集群。
+
+现有的三个项目都已完成这份清单（order-ops 2026-12-10，zonebreaker 和 chess-coach
+2026-12-11）；homepage 一开始就使用这个结构。
 
 各项目的说明：
 
 - **order-ops**（已在它的第 9 阶段完成）：只含应用层；迁移在滚动更新之前运行；主机上的 MCP
   服务器需要在 hosts 文件里加 `order-ops.localhost`（§4）。不需要局域网访问。
-- **zonebreaker**：静态 nginx（`nginx-unprivileged`），没有数据库、Job 和 Secret。现在在自己的
-  kind 集群里用 NodePort 30090 的 Service，并在 8443 上自带 HTTPS，镜像 tag 是 `local`。需要改成
-  ClusterIP Service，加上 HTTPRoute，tag 每次不同，每个 Pod 的 CPU limit 为 120m（§8），并用局域网模式
-  （§4.1）在手机上测试，替代它自己的 8443 端口。它的路由要为 `.wasm` 和 `.pck` 下载设置
-  `timeouts.request`（§3.2）。它的 CI 在构建镜像前先用 Godot 导出游戏。
-- **chess-coach**：一个 FastAPI 进程加一个 Stockfish 进程池。在换成 PostgreSQL 并在数据库里认领
-  复盘任务之前，使用 `Recreate`（§6）；复制 PostgreSQL 模板；把 SQLite 数据导入一次。迁移时删除
-  它的 kind 集群 `chess-coach` 和 `deploy/platform/kind/`。公开部署之前通过 `SecurityPolicy` 加
-  basic auth 或 OIDC。
+- **zonebreaker**（2026-12-11 完成）：静态 nginx（`nginx-unprivileged`），没有数据库、Job 和
+  Secret。ClusterIP Service，HTTPRoute 为 `.wasm` 和 `.pck` 下载设置了 `timeouts.request`（§3.2），
+  两个副本，每个 CPU limit 为 120m（§8），并用局域网模式（§4.1）在手机上测试，替代了它原来的
+  8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。
+- **chess-coach**（第一步 2026-12-11 完成）：一个 FastAPI 进程加一个 Stockfish 进程池，目前用
+  `Recreate`（§6），SQLite 放在 PVC 里。第二步：复制 `templates/postgres.yaml`，把 SQLite 数据导入
+  一次，用 Job 运行数据库迁移，在数据库里认领复盘任务，然后改回滚动更新。公开部署之前通过
+  `SecurityPolicy` 加 basic auth 或 OIDC。它的 LLM 服务商是 Claude API。
 - **homepage**：一开始就使用本结构。
 
-端口：剩下的 kind 集群发布了 8089（chess-coach）、8090 和 8443（zonebreaker）。执行 `make lan`
-之前，必须先释放 zonebreaker 的 8443；在那之前用 `make lan LAN_HTTPS_PORT=9443`。
 
 ## 12. 本仓库的开发阶段
 
@@ -364,21 +379,32 @@ deploy/
 3. **局域网模式**（已完成）：`make lan` / `make lan-off` / `make lan-ca` / `make verify-lan`、
    `gateway/platform-info`、mkcert 证书、§3.2 的大文件下载检查（它发现了 15 秒的默认超时），以及
    在 Android 和 iOS 上安装根证书的说明。
-4. **迁移其余项目**：zonebreaker（手机测试需要第 3 阶段）、chess-coach，然后是 homepage。
-5. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret、备份，以及
-   第一次公开部署。
+4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（第一步已完成；PostgreSQL 那一步使用
+   `v0.3.0` 加入的 `templates/postgres.yaml`），然后是 homepage。
+5. **云**：A1 虚拟机上的 k3s、平台层的云上 overlay（HTTPS、cert-manager）、Secret 和镜像拉取
+   凭证、备份 CronJob 和 `SecurityPolicy` 模板，以及第一次公开部署。
 
 ## 13. 以后
 
 共用的 PostgreSQL 服务器，每个项目一个数据库；集中的日志和监控（例如 Loki 和 Prometheus）；
 云上集群使用 GitOps（Argo CD 或 Flux）；命名空间之间的 NetworkPolicy，默认拒绝出站流量，每个
-项目的允许列表写在各自的 SPEC 里（chess-coach：它的 LLM 服务商、Google 和 Apple 的登录接口、
-DNS）。
+项目的允许列表写在各自的 SPEC 里（chess-coach：现在是 Claude API 的 `api.anthropic.com` 和 DNS，
+以后加上 Google 和 Apple 的登录接口）。普通的 NetworkPolicy 只能按 IP 地址匹配，不能按域名，所以
+按域名放行需要一个出站代理，或者支持 DNS 规则的 CNI；这也是这一项要决定的内容。
 
 ## 14. 待定问题
 
 1. 域名。
-2. 云上的 Secret：用脚本从密码管理器创建、Sealed Secrets，还是 SOPS。
+2. 云上的 Secret：用脚本从密码管理器创建、Sealed Secrets，还是 SOPS。目前已知的键：chess-coach
+   的 `llm-api-key` 和 `postgres-password`；order-ops 的两个键（见它的 SPEC）。
 3. 云上的 TLS 监听器和证书配置。
 4. 数据库备份，以及备份存在哪里。
 5. 是否在虚拟机前面加一个 Network Load Balancer。
+6. **私有镜像。** 各项目的仓库是私有的，所以它们在 GHCR 上的镜像包默认也是私有的，云上集群需要
+   在每个命名空间里放一个镜像拉取凭证（image pull secret）。它怎么创建和轮换（用只有
+   `read:packages` 权限的 GitHub token），和第 2 个问题一起决定。也可以把镜像包设成公开，由项目
+   自己决定：chess-coach 的镜像里带有 Stockfish（GPL），公开镜像就意味着也要公开对应的源码。
+7. **不保存密钥调用 Claude API（可选）。** Pod 可以不用 `llm-api-key` Secret，而是用自己的
+   Kubernetes ServiceAccount 令牌换取短期的 Claude API 令牌（身份联合）。k3s 的令牌签发地址只在
+   集群内部可达，所以要把集群的公钥手动登记到 Claude Console 里。这是整个集群层面的设置；做不做在
+   云上阶段决定，先查阅 Claude 的文档。

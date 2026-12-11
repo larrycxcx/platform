@@ -43,8 +43,13 @@ CURRENT_LAN_DOMAIN = $(KCTL) -n gateway get configmap platform-info -o jsonpath=
 # The download check: 50 MB at 1 MB/s takes about 50 s, longer than Envoy's usual 15 s.
 SLOW_RATE ?= 1M
 BIG_FILE_BYTES = 52428800
+# templates/postgres.yaml filled in for a throwaway namespace (make test, make verify-postgres).
+PG_CHECK_NS = platform-pg-check
+PG_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/$(PG_CHECK_NS)/g' -e 's/PROJECT_DB/check_db/g' \
+	templates/postgres.yaml
 
-.PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan
+.PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan \
+	verify-postgres
 
 help:
 	@echo "up      - create the k3d cluster, registry and port $(HOST_HTTP_PORT), install the platform layer"
@@ -57,6 +62,7 @@ help:
 	@echo "lan-off - LAN mode off: listener, certificate Secret, lanDomain and port removed"
 	@echo "lan-ca  - where mkcert's root certificate is, to install on a phone"
 	@echo "verify-lan - check app over the LAN listener, plus a slow 50 MB download"
+	@echo "verify-postgres - run templates/postgres.yaml in a restricted namespace, query it, remove it"
 
 # Idempotent: an existing cluster is kept, the platform layer is (re)applied.
 up:
@@ -96,6 +102,24 @@ test:
 	sed 's/LAN_DOMAIN/192-0-2-1.sslip.io/' k8s/lan/on.yaml \
 		| $(PYTHON) -c "import sys, yaml; assert len(list(yaml.safe_load_all(sys.stdin))) == 2"
 	$(PYTHON) -c "import sys, yaml; assert len(list(yaml.safe_load_all(sys.stdin))) == 2" < k8s/lan/off.yaml
+	$(PG_TEMPLATE) | $(CHECK_LAYER) --namespace $(PG_CHECK_NS) --partial
+	@! $(PG_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder in the template."; exit 1; }
+
+# The PostgreSQL template on the cluster: a namespace with the restricted Pod Security profile
+# (so the template's security settings are enforced), a random password, one query, then removed.
+verify-postgres:
+	$(KCTL) create namespace $(PG_CHECK_NS) --dry-run=client -o yaml | $(KCTL) apply -f -
+	$(KCTL) label namespace $(PG_CHECK_NS) pod-security.kubernetes.io/enforce=restricted --overwrite
+	@$(KCTL) -n $(PG_CHECK_NS) create secret generic $(PG_CHECK_NS)-secrets \
+		--from-literal=postgres-password=$$($(PYTHON) -c "import secrets; print(secrets.token_hex(16))") \
+		--dry-run=client -o yaml | $(KCTL) apply -f -
+	$(PG_TEMPLATE) | $(KCTL) apply -f -
+	$(KCTL) -n $(PG_CHECK_NS) rollout status statefulset/postgres --timeout=300s
+	@result=$$($(KCTL) -n $(PG_CHECK_NS) exec postgres-0 -- \
+		psql -U check_db -d check_db -tAc "select current_user || ' ' || split_part(version(), ' ', 2)"); \
+	echo "Query answered: $$result"; \
+	case "$$result" in "check_db 16."*) ;; *) echo "Unexpected answer."; exit 1;; esac
+	$(KCTL) delete namespace $(PG_CHECK_NS) --wait=false
 
 # Pushes an image to the local registry and serves it through the gateway at check.localhost,
 # so a passing run proves the registry mirror, the namespace label selector and the route.

@@ -1,0 +1,111 @@
+# PostgreSQL template (platform SPEC §6). Copy it into the project's base and fill in the
+# placeholders, for example:
+#
+#   sed -e 's/PROJECT_NAMESPACE/chess-coach/g' -e 's/PROJECT_DB/chess_coach/g' \
+#       platform/templates/postgres.yaml > deploy/k8s/base/postgres.yaml
+#
+#   PROJECT_NAMESPACE  the project's namespace; the password is read from the Secret
+#                      PROJECT_NAMESPACE-secrets, key postgres-password (§6, one Secret per project)
+#   PROJECT_DB         database user and database name (letters, digits, underscores)
+#
+# The copy belongs to the project, which may raise the volume size or the resources to fit its
+# quota (§8). The major version (postgres:16) is the same for every project; a major upgrade is
+# done here first, then in each project with a dump and restore. Inside the namespace the database
+# is postgres:5432 (Service "postgres"); nothing outside the namespace can reach it through the
+# gateway, which only routes HTTP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: PROJECT_NAMESPACE
+spec:
+  clusterIP: None  # headless: stable DNS name postgres.PROJECT_NAMESPACE.svc for the StatefulSet pod
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: PROJECT_NAMESPACE
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false  # no injected *_PORT variables (§6)
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999  # the postgres user of the official image
+        runAsGroup: 999
+        fsGroup: 999  # lets that user write to the volume
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: postgres:16
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: PROJECT_DB
+            - name: POSTGRES_DB
+              value: PROJECT_DB
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: PROJECT_NAMESPACE-secrets
+                  key: postgres-password
+            - name: PGDATA  # a subdirectory: cloud volumes have a lost+found at their root
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "PROJECT_DB", "-d", "PROJECT_DB"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "PROJECT_DB", "-d", "PROJECT_DB"]
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 250m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+            - name: run  # the socket directory; the image's own is not writable as user 999
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: run
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        # No storageClassName: the cluster's default storage class (§6).
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi  # overlays may raise this (e.g. the cloud's minimum volume size)

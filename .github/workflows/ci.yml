@@ -30,6 +30,7 @@ jobs:
           sudo install -m 0755 "$RUNNER_TEMP/mkcert" /usr/local/bin/mkcert
       - run: make up
       - run: make verify
+      - run: make verify-postgres   # templates/postgres.yaml under the restricted profile
       - name: LAN mode on, check it with a slow 50 MB download, off again
         run: |
           make lan

@@ -1,6 +1,8 @@
 # Platform: shared deployment conventions (draft)
 
-Status: draft, revision 3 (2026-12-10). Revision 3 records LAN mode as built (§4.1) and the
+Status: draft, revision 4 (2026-12-11). Revision 4 adds the PostgreSQL template (§6), records
+the migration of zonebreaker and chess-coach (§11) and takes in chess-coach's questions for the
+cloud phase (§10, §13, §14). Revision 3 recorded LAN mode as built (§4.1) and the
 measured gateway timeout (§3.2). Revision 2 took in the requirements written by
 chess-coach (`docs/platform-requirements.md`) and zonebreaker (`deploy/zonebreaker-platform-spec.md`)
 and what the order-ops migration taught. This document is shared by every project that runs on the
@@ -236,11 +238,20 @@ network, off by default:
   class (`local-path` in k3s today, something else on another cluster). The platform chooses the
   default; `tools/check_app_layer.py` rejects the field.
 - **PostgreSQL:** projects copy `templates/postgres.yaml` from this repository (StatefulSet,
-  headless Service, PVC, `pg_isready` probes, restricted security context, data in a subdirectory
-  of the volume) and keep the copy in their base. A copy, not a remote Kustomize base, so a
-  project's manifests render offline and it upgrades on its own schedule. The template fixes the
-  major version (`postgres:16`) for all projects; a major upgrade is done here first and then in
-  each project, with a dump and restore. The backup CronJob template comes with the cloud phase.
+  headless Service `postgres`, PVC, `pg_isready` probes, restricted security context, data in a
+  subdirectory of the volume) and keep the copy in their base. A copy, not a remote Kustomize
+  base, so a project's manifests render offline and it upgrades on its own schedule.
+  - Placeholders: `PROJECT_NAMESPACE` (the namespace) and `PROJECT_DB` (database user and name);
+    the header of the template shows the `sed` command.
+  - The password comes from the project's Secret `<project>-secrets`, key `postgres-password`.
+  - Resources: requests 100m / 256Mi, limits 250m / 512Mi. A project may change them in its copy
+    to fit its quota (§8). order-ops' copy predates the template (key `POSTGRES_PASSWORD`, limits
+    1 CPU / 1Gi); it keeps it.
+  - The template fixes the major version (`postgres:16`) for all projects; a major upgrade is done
+    here first and then in each project, with a dump and restore.
+  - `make test` runs the template through the rule checker; `make verify-postgres` (also in CI)
+    starts it in a namespace with the restricted profile and runs a query.
+  - The backup CronJob template comes with the cloud phase.
 - **Secrets:** one Secret per project named `<project>-secrets`. Its keys are documented in the
   project's SPEC and are the same in every environment; only the source differs (§7). Optional
   keys are allowed (the app then runs without that feature).
@@ -287,6 +298,7 @@ Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), 
 | `make lan` / `make lan-off` | Turn LAN mode on or off (§4.1) |
 | `make lan-ca` | Print where mkcert's root certificate is, to install on a phone |
 | `make verify-lan` | Check app over the LAN listener plus a slow 50 MB download (§3.2, §4.1) |
+| `make verify-postgres` | Run `templates/postgres.yaml` in a restricted namespace, query it, remove it |
 
 ## 8. Resource budget
 
@@ -353,45 +365,48 @@ deployment raises the minor version while the platform is below 1.0.
   for this phase.
 - A project without its own accounts must not go public without a `SecurityPolicy` (basic auth or
   OIDC) on its routes (§3.1).
-- **Open:** domain name, TLS layout (§3.2), cloud Secrets (§7), database backups (for example a
-  nightly `pg_dump` CronJob to Object Storage), and whether to put an Oracle Network Load
-  Balancer in front of the VM.
+- **Open:** domain name, TLS layout (§3.2), cloud Secrets (§7), image pull secrets for private
+  images, database backups (for example a nightly `pg_dump` CronJob to Object Storage), and
+  whether to put an Oracle Network Load Balancer in front of the VM (§14).
+- **Planned for the cloud phase:** a backup CronJob template next to `templates/postgres.yaml`,
+  and a `SecurityPolicy` template or example (basic auth and OIDC) so every project protects its
+  routes the same way.
 
 ## 11. Migrating the existing projects
 
 Common checklist for each project:
 
-- [ ] Remove gateway pieces from the manifests (Gateway, GatewayClass, EnvoyProxy, NodePort and
+- [x] Remove gateway pieces from the manifests (Gateway, GatewayClass, EnvoyProxy, NodePort and
       LoadBalancer Services, host ports, the project's own TLS port and certificate).
-- [ ] Add the namespace labels, ResourceQuota and LimitRange (§3.1, §8).
-- [ ] Add HTTPRoutes to `gateway/public` with hostnames (§4).
-- [ ] Pod settings of §6, including `enableServiceLinks: false`.
-- [ ] Rename the overlay to `local`, add an empty-shell `cloud` overlay.
-- [ ] Tag images as in §5 and deploy through the local registry.
-- [ ] Provide the make targets of §7.1.
-- [ ] Run `tools/check_app_layer.py` in CI, update CI to §9, update the README.
-- [ ] Delete the old per-project kind cluster.
+- [x] Add the namespace labels, ResourceQuota and LimitRange (§3.1, §8).
+- [x] Add HTTPRoutes to `gateway/public` with hostnames (§4).
+- [x] Pod settings of §6, including `enableServiceLinks: false`.
+- [x] Rename the overlay to `local`, add an empty-shell `cloud` overlay.
+- [x] Tag images as in §5 and deploy through the local registry.
+- [x] Provide the make targets of §7.1.
+- [x] Run `tools/check_app_layer.py` in CI, update CI to §9, update the README.
+- [x] Delete the old per-project kind cluster.
+
+All three existing projects have completed the list (order-ops 2026-12-10, zonebreaker and
+chess-coach 2026-12-11); homepage will start with this structure.
 
 Project notes:
 
 - **order-ops** (done in its Phase 9): application layer only; migrations run before the rollout;
   the MCP server on the host needs the hosts-file line for `order-ops.localhost` (§4). No LAN
   access needed.
-- **zonebreaker**: static nginx (`nginx-unprivileged`), no database, no Job, no Secret. Today a
-  NodePort Service on 30090 and its own HTTPS on 8443 in its own kind cluster, with image tag
-  `local`. Needs a ClusterIP Service, an HTTPRoute, changing tags, CPU limit 120m per pod (§8), and LAN
-  mode (§4.1) for phone testing, which replaces its own 8443 port. Its route sets
-  `timeouts.request` for the `.wasm` and `.pck` downloads (§3.2). Its CI exports the game with
-  Godot before building the image.
-- **chess-coach**: one FastAPI process with a Stockfish pool. Uses `Recreate` (§6) until it runs
-  on PostgreSQL and claims review jobs in the database; copies the PostgreSQL template; imports
-  its SQLite data once. Its kind cluster `chess-coach` and `deploy/platform/kind/` are deleted on
-  migration. Basic auth or OIDC via `SecurityPolicy` before any public deployment.
+- **zonebreaker** (done 2026-12-11): static nginx (`nginx-unprivileged`), no database, no Job,
+  no Secret. ClusterIP Service, HTTPRoute with `timeouts.request` for the `.wasm` and `.pck`
+  downloads (§3.2), two replicas with a CPU limit of 120m each (§8), and LAN mode (§4.1) for
+  phone testing, which replaced its own 8443 port. Its CI exports the game with Godot before
+  building the image.
+- **chess-coach** (first step done 2026-12-11): one FastAPI process with a Stockfish pool,
+  running with `Recreate` (§6) on SQLite in a PVC. Second step: copy `templates/postgres.yaml`,
+  import the SQLite data once, run migrations as a Job, claim review jobs in the database, then
+  switch back to rolling updates. Basic auth or OIDC via `SecurityPolicy` before any public
+  deployment. Its LLM provider is the Claude API.
 - **homepage**: starts with this structure.
 
-Ports: the remaining kind clusters publish 8089 (chess-coach), 8090 and 8443 (zonebreaker).
-zonebreaker's 8443 must be freed before `make lan` uses its default port; until then
-`make lan LAN_HTTPS_PORT=9443`.
 
 ## 12. Phases of this repository
 
@@ -404,22 +419,36 @@ zonebreaker's 8443 must be freed before `make lan` uses its default port; until 
 3. **LAN mode** (done): `make lan` / `make lan-off` / `make lan-ca` / `make verify-lan`,
    `gateway/platform-info`, mkcert certificate, the large-download check of §3.2 (which found the
    15 s default), documentation for installing the root CA on Android and iOS.
-4. **Remaining projects**: zonebreaker (needs Phase 3 for phone testing), chess-coach, then
-   homepage.
-5. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets,
-   backups, first public deployment.
+4. **Remaining projects**: zonebreaker (done), chess-coach (first step done; its PostgreSQL
+   step uses `templates/postgres.yaml`, added in `v0.3.0`), then homepage.
+5. **Cloud**: k3s on the A1 VM, cloud overlay of the platform (HTTPS, cert-manager), Secrets
+   and image pull secrets, the backup CronJob and `SecurityPolicy` templates, first public
+   deployment.
 
 ## 13. Later
 
 Shared PostgreSQL server with one database per project; centralized logs and metrics (for example
 Loki and Prometheus); GitOps (Argo CD or Flux) for the cloud cluster; NetworkPolicies between
 namespaces, with default-deny egress and an allow list per project, written in each project's SPEC
-(chess-coach: its LLM provider, Google's and Apple's sign-in endpoints, DNS).
+(chess-coach: `api.anthropic.com` for the Claude API and DNS now; Google's and Apple's sign-in
+endpoints later). Plain NetworkPolicies match IP addresses, not hostnames, so an allow list by
+name needs an egress proxy or a CNI with DNS-aware policies; deciding that is part of this item.
 
 ## 14. Open questions
 
 1. Domain name.
-2. Cloud Secrets: script from a password manager, Sealed Secrets, or SOPS.
+2. Cloud Secrets: script from a password manager, Sealed Secrets, or SOPS. Known keys so far:
+   chess-coach `llm-api-key` and `postgres-password`; order-ops its two keys (its SPEC).
 3. TLS listener and certificate layout in the cloud.
 4. Database backups and where they are stored.
 5. Whether to put a Network Load Balancer in front of the VM.
+6. **Private images.** Project repositories are private, so their GHCR packages are private by
+   default, and the cloud cluster needs an image pull secret in each namespace. How it is created
+   and rotated (a GitHub token with `read:packages` only) is decided with question 2. Making a
+   package public instead is the project's choice: chess-coach's image contains Stockfish (GPL),
+   so publishing the image means publishing the corresponding source too.
+7. **Claude API without a stored key (optional).** Instead of an `llm-api-key` Secret, a pod could
+   exchange its Kubernetes ServiceAccount token for a short-lived Claude API token (identity
+   federation). k3s's token issuer is only reachable inside the cluster, so the cluster's public
+   signing key would be registered in the Claude Console by hand. This is a cluster-wide setting;
+   whether to do it is decided in the cloud phase, after checking the Claude documentation.
