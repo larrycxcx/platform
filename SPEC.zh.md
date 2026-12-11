@@ -118,6 +118,11 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
 | zonebreaker | `zonebreaker.localhost` | `zonebreaker.<局域网域名>` | `zonebreaker.<域名>` |
 | chess-coach | `chess.localhost` | `chess.<局域网域名>` | `chess.<域名>` |
 
+- **云上域名：`lcxwork.com`**（2026-12-11 决定，§14 Q1），所以上表的 `<domain>` 就是
+  `lcxwork.com`：`chess.lcxwork.com`、`zonebreaker.lcxwork.com`、`order-ops.lcxwork.com`，
+  homepage 用根域名。在 Namecheap 注册，开启了 WHOIS 隐私保护和自动续费；DNS 托管在 Cloudflare
+  免费版（nameserver 是 `emely` 和 `gerald.ns.cloudflare.com`）。各项目在自己的 cloud overlay
+  里设置自己的域名，别的地方不写死域名。
 - 本地集群的入口是 `http://<域名>:8088`。8088 端口由 k3d 发布（`127.0.0.1:8088:80@loadbalancer`，
   只有本机能访问）；它是一个配置项（`HOST_HTTP_PORT`），因为 8080 经常被占用。
 - 浏览器把 `http://*.localhost` 视为安全上下文，所以需要安全上下文的功能（service worker、
@@ -400,10 +405,13 @@ deploy/
 
 ## 14. 待定问题
 
-1. 域名。
+1. ~~域名。~~ **已决定：** `lcxwork.com`，DNS 托管在 Cloudflare（§4）。
 2. 云上的 Secret：用脚本从密码管理器创建、Sealed Secrets，还是 SOPS。目前已知的键：chess-coach
    的 `llm-api-key` 和 `postgres-password`；order-ops 的两个键（见它的 SPEC）。
-3. 云上的 TLS 监听器和证书配置。
+3. 云上的 TLS 监听器和证书配置。提议：cert-manager 配合 Let's Encrypt，通过 Cloudflare API 用
+   DNS-01 签发通配证书 `*.lcxwork.com`，Gateway `public` 上一个 HTTPS 监听器，HTTP 跳转到 HTTPS；
+   Cloudflare 的记录设为 "DNS only"（不走代理），让 TLS 在 Envoy 终止，§3.2 的原样透传规则
+   继续成立。
 4. 数据库备份，以及备份存在哪里。
 5. 是否在虚拟机前面加一个 Network Load Balancer。
 6. **私有镜像。** 各项目的仓库是私有的，所以它们在 GHCR 上的镜像包默认也是私有的，云上集群需要

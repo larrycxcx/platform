@@ -129,6 +129,11 @@ versions of the same rules.
 | zonebreaker | `zonebreaker.localhost` | `zonebreaker.<lan-domain>` | `zonebreaker.<domain>` |
 | chess-coach | `chess.localhost` | `chess.<lan-domain>` | `chess.<domain>` |
 
+- **Cloud domain: `lcxwork.com`** (decided 2026-12-11, §14 Q1), so `<domain>` above is
+  `lcxwork.com`: `chess.lcxwork.com`, `zonebreaker.lcxwork.com`, `order-ops.lcxwork.com`, and
+  the apex for homepage. Registered at Namecheap with WHOIS privacy and auto-renew; DNS is
+  hosted on Cloudflare's free plan (nameservers `emely` and `gerald.ns.cloudflare.com`). Each
+  project's cloud overlay sets its own hostname; nothing else hard-codes the domain.
 - Locally the cluster entry is `http://<host>:8088`. Port 8088 is published by k3d
   (`127.0.0.1:8088:80@loadbalancer`, reachable only from this machine); it is a setting
   (`HOST_HTTP_PORT`) because 8080 is often taken.
@@ -442,10 +447,13 @@ name needs an egress proxy or a CNI with DNS-aware policies; deciding that is pa
 
 ## 14. Open questions
 
-1. Domain name.
+1. ~~Domain name.~~ **Decided:** `lcxwork.com`, DNS on Cloudflare (§4).
 2. Cloud Secrets: script from a password manager, Sealed Secrets, or SOPS. Known keys so far:
    chess-coach `llm-api-key` and `postgres-password`; order-ops its two keys (its SPEC).
-3. TLS listener and certificate layout in the cloud.
+3. TLS listener and certificate layout in the cloud. Proposal: cert-manager with Let's
+   Encrypt, a DNS-01 wildcard certificate `*.lcxwork.com` through the Cloudflare API, one HTTPS
+   listener on Gateway `public`, HTTP redirected to HTTPS; Cloudflare records "DNS only" (not
+   proxied), so TLS ends at Envoy and §3.2's pass-through rule holds.
 4. Database backups and where they are stored.
 5. Whether to put a Network Load Balancer in front of the VM.
 6. **Private images.** Project repositories are private, so their GHCR packages are private by
