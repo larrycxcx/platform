@@ -92,7 +92,8 @@ kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_l
 It needs Python 3.10+ and PyYAML (preinstalled on GitHub's Ubuntu runners). Every project runs it
 on each of its overlays in CI, from a checkout of this repository at the pinned tag (§9). Projects
 add their own checks on top (quota fit, probe paths, engine memory); order-ops keeps its pytest
-versions of the same rules.
+versions of the same rules. The cloud overlay is checked with `--cloud` as well, which adds the
+public-route rule of §10.
 
 ### 3.2 The Gateway
 
@@ -373,8 +374,21 @@ deployment raises the minor version while the platform is below 1.0.
 - Apps that need their public address (sign-in callbacks) get it from their cloud overlay, for
   example `https://chess.<domain>`. OAuth providers accept only HTTPS callbacks, so sign-in waits
   for this phase.
-- A project without its own accounts must not go public without a `SecurityPolicy` (basic auth or
-  OIDC) on its routes (§3.1).
+- **Every public route is protected or declared public.** In the cloud overlay each HTTPRoute
+  either is the target of a `SecurityPolicy` (basic auth or OIDC, §3.1) or carries the annotation
+  `platform.lcxwork.com/public` whose value says why it may be open, for example:
+
+  ```yaml
+  metadata:
+    annotations:
+      platform.lcxwork.com/public: "static web game, no user data, no paid backend"
+  ```
+
+  Open is right for content meant for anyone with nothing to protect (zonebreaker) or for an app
+  with its own authentication (order-ops' API keys). A project with data or a paid backend and no
+  accounts of its own (chess-coach) needs a `SecurityPolicy`. `check_app_layer.py --cloud` rejects
+  routes that have neither; a `BackendTrafficPolicy` (for example a rate limit) does not count as
+  protection but is a good addition to a public route.
 - **Decided** (§14): domain `lcxwork.com` on Cloudflare DNS; TLS by cert-manager with a DNS-01
   wildcard certificate; Secrets and image pull secrets created by a script; no load balancer in
   front of the VM, whose reserved public IP the DNS records point to.
@@ -410,7 +424,9 @@ Project notes:
   no Secret. ClusterIP Service, HTTPRoute with `timeouts.request` for the `.wasm` and `.pck`
   downloads (§3.2), two replicas with a CPU limit of 120m each (§8), and LAN mode (§4.1) for
   phone testing, which replaced its own 8443 port. Its CI exports the game with Godot before
-  building the image.
+  building the image. For the cloud (decided 2026-12-11): its route is declared public (§10),
+  and its image stays private on GHCR with the `ghcr-pull` secret (§14 Q6), because the image
+  bundles the CraftPix assets as files.
 - **chess-coach** (done 2026-12-11, in two steps): one FastAPI process with a Stockfish pool.
   First on SQLite with `Recreate`; then PostgreSQL from `templates/postgres.yaml` (identical to
   the template), the SQLite data imported once, Alembic migrations as a Job before the rollout

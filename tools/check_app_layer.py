@@ -10,7 +10,8 @@ when it does not, 2 on unusable input.
 
 Manifests applied on their own (for example a seed Job) can be appended to the stream after a
 ``---`` line; use ``--partial`` to check such files without the namespace, quota and route rules
-that only a complete layer can meet.
+that only a complete layer can meet. Check the cloud overlay with ``--cloud``: there every
+HTTPRoute needs a SecurityPolicy or the annotation ``platform.lcxwork.com/public`` (§10).
 
 Requires Python 3.10+ and PyYAML.
 """
@@ -55,6 +56,8 @@ PLATFORM_KINDS = {
     "UDPRoute",
 }
 ROUTE_POLICY_KINDS = {"SecurityPolicy", "BackendTrafficPolicy"}
+# In the cloud, an HTTPRoute without a SecurityPolicy must say why it may be public (§10).
+PUBLIC_ANNOTATION = "platform.lcxwork.com/public"
 # Cluster-scoped kinds a project could plausibly write; a Namespace other than its own is
 # reported separately.
 CLUSTER_SCOPED_KINDS = {
@@ -247,6 +250,35 @@ def check_route_policies(docs: list[Doc]) -> Iterator[Violation]:
                 yield Violation(where, f"targets HTTPRoute {ref.get('name')!r}, not in this layer")
 
 
+def protected_routes(docs: list[Doc]) -> set[str]:
+    """Names of the HTTPRoutes that a SecurityPolicy in ``docs`` targets."""
+    names: set[str] = set()
+    for doc in docs:
+        if doc["kind"] != "SecurityPolicy":
+            continue
+        spec = doc.get("spec") or {}
+        refs = list(spec.get("targetRefs") or [])
+        if spec.get("targetRef"):
+            refs.append(spec["targetRef"])
+        names.update(ref.get("name", "") for ref in refs if ref.get("kind") == "HTTPRoute")
+    return names
+
+
+def check_public_routes(docs: list[Doc]) -> Iterator[Violation]:
+    """Cloud: every HTTPRoute has a SecurityPolicy or declares why it may be public (§10)."""
+    protected = protected_routes(docs)
+    for doc in docs:
+        if doc["kind"] != "HTTPRoute" or doc["metadata"].get("name") in protected:
+            continue
+        annotations = doc["metadata"].get("annotations") or {}
+        if not str(annotations.get(PUBLIC_ANNOTATION, "")).strip():
+            yield Violation(
+                label(doc),
+                f"needs a SecurityPolicy, or the annotation {PUBLIC_ANNOTATION} "
+                "with the reason it may be public",
+            )
+
+
 # --- pod rules (§5, §6, Pod Security restricted) --------------------------------------------------
 
 
@@ -334,11 +366,14 @@ def check_container(where: str, container: Doc, pod_security: Doc) -> Iterator[V
 # --- entry points ---------------------------------------------------------------------------------
 
 
-def check(docs: list[Doc], namespace: str, *, partial: bool = False) -> list[Violation]:
+def check(
+    docs: list[Doc], namespace: str, *, partial: bool = False, cloud: bool = False
+) -> list[Violation]:
     """All violations in ``docs`` for the project namespace ``namespace``.
 
     ``partial`` skips the rules only a complete layer can meet (its Namespace, quota and
-    LimitRange), for manifests that are applied on their own.
+    LimitRange), for manifests that are applied on their own. ``cloud`` adds the rules for the
+    public cloud overlay: every route protected or declared public.
     """
     found = list(check_kinds_and_namespaces(docs, namespace))
     if not partial:
@@ -349,6 +384,8 @@ def check(docs: list[Doc], namespace: str, *, partial: bool = False) -> list[Vio
     found += check_routes(docs)
     if not partial:
         found += check_route_policies(docs)
+    if cloud:
+        found += check_public_routes(docs)
     for where, pod in pod_templates(docs):
         found += check_pod(where, pod)
     return found
@@ -363,6 +400,11 @@ def main(argv: list[str] | None = None, stdin: TextIO = sys.stdin) -> int:
         action="store_true",
         help="manifests applied on their own: skip the namespace, quota and route-policy rules",
     )
+    parser.add_argument(
+        "--cloud",
+        action="store_true",
+        help=f"the cloud overlay: every HTTPRoute needs a SecurityPolicy or {PUBLIC_ANNOTATION}",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -374,7 +416,7 @@ def main(argv: list[str] | None = None, stdin: TextIO = sys.stdin) -> int:
         print("check_app_layer: no manifests on standard input", file=sys.stderr)
         return 2
 
-    violations = check(docs, args.namespace, partial=args.partial)
+    violations = check(docs, args.namespace, partial=args.partial, cloud=args.cloud)
     for violation in violations:
         print(violation)
     if violations:

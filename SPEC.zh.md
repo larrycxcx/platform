@@ -83,7 +83,8 @@ kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_l
 
 它需要 Python 3.10+ 和 PyYAML（GitHub 的 Ubuntu runner 已预装）。每个项目在 CI 里，从按固定
 tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项目可以在此之上加自己的检查（配额是否
-放得下、探针路径、引擎内存）；order-ops 保留它用 pytest 写的同类检查。
+放得下、探针路径、引擎内存）；order-ops 保留它用 pytest 写的同类检查。cloud overlay 还要加上
+`--cloud` 再检查一次，它会加上 §10 的公开路由规则。
 
 ### 3.2 Gateway
 
@@ -339,8 +340,20 @@ deploy/
 - 各项目用相同的命令部署，加上 `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`。
 - 需要知道自己公开地址的应用（登录回调），从 cloud overlay 里获得，例如 `https://chess.<域名>`。
   OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
-- 没有自己账号功能的项目，在路由上没有 `SecurityPolicy`（basic auth 或 OIDC，§3.1）之前不能
-  公开。
+- **每个公开路由要么有保护，要么声明公开。** cloud overlay 里的每个 HTTPRoute，要么是某个
+  `SecurityPolicy`（basic auth 或 OIDC，§3.1）的目标，要么带上注解 `platform.lcxwork.com/public`，
+  注解的值写明为什么可以公开，例如：
+
+  ```yaml
+  metadata:
+    annotations:
+      platform.lcxwork.com/public: "static web game, no user data, no paid backend"
+  ```
+
+  适合公开的是：本来就给所有人用、没有要保护的东西的内容（zonebreaker），或者自带认证的应用
+  （order-ops 的 API Key）。有数据或有付费后端、又没有自己账号系统的项目（chess-coach）必须加
+  `SecurityPolicy`。`check_app_layer.py --cloud` 会拒绝两者都没有的路由；`BackendTrafficPolicy`
+  （例如限流）不算保护，但很适合加在公开路由上。
 - **已决定**（§14）：域名 `lcxwork.com`，DNS 托管在 Cloudflare；TLS 由 cert-manager 用 DNS-01
   签发通配证书；Secret 和镜像拉取凭证用脚本创建；虚拟机前面不加负载均衡器，DNS 记录指向虚拟机
   的保留公网 IP。
@@ -373,7 +386,9 @@ deploy/
 - **zonebreaker**（2026-12-11 完成）：静态 nginx（`nginx-unprivileged`），没有数据库、Job 和
   Secret。ClusterIP Service，HTTPRoute 为 `.wasm` 和 `.pck` 下载设置了 `timeouts.request`（§3.2），
   两个副本，每个 CPU limit 为 120m（§8），并用局域网模式（§4.1）在手机上测试，替代了它原来的
-  8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。
+  8443 端口。它的 CI 在构建镜像前先用 Godot 导出游戏。云上（2026-12-11 决定）：它的路由声明为
+  公开（§10）；镜像在 GHCR 上保持私有，使用 `ghcr-pull` 凭证（§14 Q6），因为镜像里以文件形式带着
+  CraftPix 素材。
 - **chess-coach**（2026-12-11 完成，分两步）：一个 FastAPI 进程加一个 Stockfish 进程池。先在
   SQLite 上用 `Recreate`；然后改用 `templates/postgres.yaml` 的 PostgreSQL（和模板一致），把 SQLite
   数据导入一次，在滚动更新之前用 Job 运行 Alembic 迁移（§6），在数据库里认领复盘任务，并改用

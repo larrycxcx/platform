@@ -13,6 +13,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_app_layer as checker  # noqa: E402
+import yaml  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 NS = "demo"
@@ -250,6 +251,49 @@ class RouteRulesTest(CheckTestCase):
             }
         ]
         self.assertEqual(checker.check(docs, NS), [])
+
+
+class CloudRulesTest(CheckTestCase):
+    """--cloud: every route is protected by a SecurityPolicy or declared public (§10)."""
+
+    @staticmethod
+    def unprotected() -> list[dict[str, Any]]:
+        return [d for d in valid_layer() if d["kind"] != "SecurityPolicy"]
+
+    def test_protected_route_passes(self) -> None:
+        self.assertEqual(checker.check(valid_layer(), NS, cloud=True), [])
+
+    def test_unprotected_route_fails_only_in_the_cloud(self) -> None:
+        docs = self.unprotected()
+        self.assertEqual(checker.check(docs, NS), [])
+        self.assertViolation(docs, "HTTPRoute/web: needs a SecurityPolicy", cloud=True)
+
+    def test_declared_public_route_passes(self) -> None:
+        docs = self.unprotected()
+        find(docs, "HTTPRoute")["metadata"]["annotations"] = {
+            checker.PUBLIC_ANNOTATION: "static game, no data"
+        }
+        self.assertEqual(checker.check(docs, NS, cloud=True), [])
+
+    def test_public_annotation_needs_a_reason(self) -> None:
+        docs = self.unprotected()
+        find(docs, "HTTPRoute")["metadata"]["annotations"] = {checker.PUBLIC_ANNOTATION: " "}
+        self.assertViolation(docs, "needs a SecurityPolicy", cloud=True)
+
+    def test_backend_traffic_policy_does_not_protect(self) -> None:
+        docs = self.unprotected() + [
+            {
+                "kind": "BackendTrafficPolicy",
+                "metadata": {"name": "limits", "namespace": NS},
+                "spec": {"targetRefs": [{"kind": "HTTPRoute", "name": "web"}]},
+            }
+        ]
+        self.assertViolation(docs, "needs a SecurityPolicy", cloud=True)
+
+    def test_command_line_flag(self) -> None:
+        text = "---\n".join(yaml.safe_dump(d) for d in self.unprotected())
+        self.assertEqual(checker.main(["--namespace", NS], io.StringIO(text)), 0)
+        self.assertEqual(checker.main(["--namespace", NS, "--cloud"], io.StringIO(text)), 1)
 
 
 class PodRulesTest(CheckTestCase):

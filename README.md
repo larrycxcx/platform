@@ -121,6 +121,8 @@ Every project checks its manifests with the shared rule checker (Python 3.10+ an
 kubectl kustomize deploy/k8s/overlays/local | python3 platform/tools/check_app_layer.py --namespace <project>
 # a manifest applied on its own, e.g. a seed Job: skip the namespace, quota and policy rules
 python3 platform/tools/check_app_layer.py --namespace <project> --partial < deploy/k8s/overlays/local/seed-job.yaml
+# the cloud overlay: also every route protected by a SecurityPolicy or declared public (SPEC §10)
+kubectl kustomize deploy/k8s/overlays/cloud | python3 platform/tools/check_app_layer.py --namespace <project> --cloud
 ```
 
 It prints one line per violation and exits 1, or prints `OK` and exits 0. In GitHub Actions:
