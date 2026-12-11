@@ -34,6 +34,10 @@ centralized logging and metrics (noted in §13).
   k3s. The k3s version is pinned once in this repository and used for local, CI and cloud:
   `rancher/k3s:v1.36.6-k3s1` (in `k3d/cluster.yaml`; k3d's own default is older, so the pin
   matters).
+- **Projects target Kubernetes, not k3s.** k3s is a certified Kubernetes distribution; project
+  manifests use only the standard Kubernetes API and must not depend on what k3s bundles
+  (ServiceLB, Traefik, the `local-path` storage class). The platform layer deals with those, so a
+  project would run unchanged on another cluster (for example OKE) if the platform moved.
 - **k3d version:** v5.9.0, pinned in this repository's CI. On Windows install it with
   `winget install k3d.k3d` and check `k3d version`; project Makefiles call `k3d` only through the
   platform's `make up`, with `K3D=<path>` when it is not on the `PATH` yet.
@@ -227,6 +231,10 @@ network, off by default:
     code runs on the new schema, so migrations need not be backward-compatible.
 - **State:** each project keeps its own database inside its namespace. Deleting the namespace
   deletes the project's data. A shared database server is a later option (§13), not the default.
+- **Storage:** PersistentVolumeClaims (also StatefulSet `volumeClaimTemplates` and ephemeral
+  volumes) do not set `storageClassName`, not even `""`, so they get the cluster's default storage
+  class (`local-path` in k3s today, something else on another cluster). The platform chooses the
+  default; `tools/check_app_layer.py` rejects the field.
 - **PostgreSQL:** projects copy `templates/postgres.yaml` from this repository (StatefulSet,
   headless Service, PVC, `pg_isready` probes, restricted security context, data in a subdirectory
   of the volume) and keep the copy in their base. A copy, not a remote Kustomize base, so a

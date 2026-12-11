@@ -175,6 +175,35 @@ class LayerRulesTest(CheckTestCase):
         find(docs, "Service")["spec"]["externalIPs"] = ["1.2.3.4"]
         self.assertViolation(docs, "externalIPs are not allowed")
 
+    def test_claims_use_the_default_storage_class(self) -> None:
+        size = {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}}}
+        claim = {"kind": "PersistentVolumeClaim", "metadata": {"name": "data", "namespace": NS}}
+        statefulset = {
+            "kind": "StatefulSet",
+            "metadata": {"name": "postgres", "namespace": NS},
+            "spec": {
+                "template": {"spec": copy.deepcopy(POD_SPEC)},
+                "volumeClaimTemplates": [{"metadata": {"name": "data"}, "spec": dict(size)}],
+            },
+        }
+        docs = valid_layer() + [{**claim, "spec": dict(size)}, statefulset]
+        self.assertEqual(checker.check(docs, NS), [])
+        # Any value is refused, "" too: it turns dynamic provisioning off.
+        for value in ("local-path", "standard", ""):
+            docs = valid_layer() + [{**claim, "spec": {**size, "storageClassName": value}}]
+            self.assertViolation(docs, "PersistentVolumeClaim/data: storageClassName")
+        templated = copy.deepcopy(statefulset)
+        templated["spec"]["volumeClaimTemplates"][0]["spec"]["storageClassName"] = "local-path"
+        self.assertViolation(valid_layer() + [templated], "volumeClaimTemplate data: storageClass")
+        docs = valid_layer()
+        find(docs, "Deployment")["spec"]["template"]["spec"]["volumes"] = [
+            {
+                "name": "scratch",
+                "ephemeral": {"volumeClaimTemplate": {"spec": {"storageClassName": "local-path"}}},
+            }
+        ]
+        self.assertViolation(docs, "volume scratch: storageClassName is not allowed")
+
 
 class RouteRulesTest(CheckTestCase):
     def test_route_must_attach_to_gateway_public(self) -> None:

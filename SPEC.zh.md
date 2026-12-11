@@ -30,6 +30,9 @@ homepage）。各项目自己的 SPEC 引用本文档，不再重复其内容。
 - **发行版和版本相同。** k3d 是在 Docker 里运行 k3s，所以三个环境运行的都是 k3s。k3s 的版本
   在本仓库里统一固定，本地、CI 和云上都使用它：`rancher/k3s:v1.36.6-k3s1`（写在
   `k3d/cluster.yaml` 里；k3d 自带的默认版本更旧，所以必须明确固定）。
+- **项目面向 Kubernetes，而不是 k3s。** k3s 是经过认证的 Kubernetes 发行版；项目的清单只使用
+  标准的 Kubernetes API，不能依赖 k3s 自带的组件（ServiceLB、Traefik、`local-path` 存储类）。这些
+  由平台层负责，所以平台以后换到别的集群（例如 OKE）时，项目不用改动。
 - **k3d 版本：** v5.9.0，固定在本仓库的 CI 里。Windows 上用 `winget install k3d.k3d` 安装，并用
   `k3d version` 确认；各项目的 Makefile 只通过平台的 `make up` 调用 `k3d`，k3d 还不在 `PATH`
   上时传 `K3D=<路径>`。
@@ -205,6 +208,9 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
     数据库结构上，所以迁移不需要兼容旧代码。
 - **状态：** 每个项目把自己的数据库放在自己的命名空间里。删除命名空间就会删除该项目的数据。
   共用的数据库服务器是以后的选项（§13），不是默认做法。
+- **存储：** PersistentVolumeClaim（包括 StatefulSet 的 `volumeClaimTemplates` 和临时卷）不写
+  `storageClassName`，也不写 `""`，这样就使用集群默认的存储类（现在 k3s 上是 `local-path`，换了
+  集群就是别的）。默认存储类由平台决定；`tools/check_app_layer.py` 会拒绝这个字段。
 - **PostgreSQL：** 各项目从本仓库复制 `templates/postgres.yaml`（StatefulSet、headless Service、
   PVC、`pg_isready` 探针、restricted 安全设置、数据放在卷的子目录里），放进自己的 base。用复制
   而不是远程 Kustomize base，是为了让项目的 manifests 不联网也能渲染，并且各项目按自己的节奏

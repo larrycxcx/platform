@@ -99,7 +99,7 @@ def label(doc: Doc) -> str:
 
 def load_documents(stream: TextIO) -> list[Doc]:
     """All non-empty YAML documents in ``stream``; raises ValueError on other content."""
-    docs = []
+    docs: list[Doc] = []
     for doc in yaml.safe_load_all(stream):
         if doc is None:
             continue
@@ -170,6 +170,32 @@ def check_services(docs: list[Doc]) -> Iterator[Violation]:
             yield Violation(label(doc), f"type {service_type} is not allowed, use ClusterIP")
         if spec.get("externalIPs"):
             yield Violation(label(doc), "externalIPs are not allowed")
+
+
+def claim_specs(docs: list[Doc]) -> Iterator[tuple[str, Doc]]:
+    """Every PersistentVolumeClaim spec: claims, StatefulSet claim templates, ephemeral volumes."""
+    for doc in docs:
+        spec = doc.get("spec") or {}
+        if doc["kind"] == "PersistentVolumeClaim":
+            yield label(doc), spec
+        if doc["kind"] == "StatefulSet":
+            for template in spec.get("volumeClaimTemplates") or []:
+                name = (template.get("metadata") or {}).get("name", "?")
+                yield f"{label(doc)} volumeClaimTemplate {name}", template.get("spec") or {}
+    for where, pod in pod_templates(docs):
+        for volume in pod.get("volumes") or []:
+            template = (volume.get("ephemeral") or {}).get("volumeClaimTemplate")
+            if template is not None:
+                yield f"{where} volume {volume.get('name', '?')}", template.get("spec") or {}
+
+
+def check_storage(docs: list[Doc]) -> Iterator[Violation]:
+    """Claims use the cluster's default storage class, so manifests run on any cluster (§6)."""
+    for where, spec in claim_specs(docs):
+        if "storageClassName" in spec:
+            yield Violation(
+                where, "storageClassName is not allowed: leave it out for the default storage"
+            )
 
 
 def check_routes(docs: list[Doc]) -> Iterator[Violation]:
@@ -319,6 +345,7 @@ def check(docs: list[Doc], namespace: str, *, partial: bool = False) -> list[Vio
         found += check_namespace_object(docs, namespace)
         found += check_quota_and_limits(docs, namespace)
     found += check_services(docs)
+    found += check_storage(docs)
     found += check_routes(docs)
     if not partial:
         found += check_route_policies(docs)
