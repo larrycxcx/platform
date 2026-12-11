@@ -22,8 +22,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install k3d
         run: |
-          curl -fsSLo k3d "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
-          sudo install -m 0755 k3d /usr/local/bin/k3d
+          # Into RUNNER_TEMP: the checkout already has a k3d/ directory.
+          curl -fsSLo "$RUNNER_TEMP/k3d" "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          sudo install -m 0755 "$RUNNER_TEMP/k3d" /usr/local/bin/k3d
       - run: make up
       - run: make verify
       - name: Diagnostics on failure
