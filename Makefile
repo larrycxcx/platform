@@ -54,8 +54,19 @@ BASIC_AUTH_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/platform-check/g' -e 's/PROJEC
 SHA_HTPASSWD = $(PYTHON) -c "import base64, hashlib, sys; \
 	print(sys.argv[1] + ':{SHA}' + base64.b64encode(hashlib.sha1(sys.argv[2].encode()).digest()).decode())"
 
+# The cloud VM (SPEC §10). CLOUD_KEY is the SSH private key; leave it empty to use ssh's own
+# configuration. The Kubernetes API stays private: `make cloud-tunnel` forwards CLOUD_API_PORT
+# on this machine to the VM's 6443, and context $(CLOUD_CONTEXT) points there.
+K3S_VERSION = v1.36.6+k3s1
+CLOUD_HOST ?= 140.238.143.247
+CLOUD_USER ?= ubuntu
+CLOUD_KEY ?= $$HOME/.ssh/oci_apps
+CLOUD_CONTEXT ?= oci
+CLOUD_API_PORT ?= 16443
+CLOUD_SSH = ssh $(if $(CLOUD_KEY),-i $(CLOUD_KEY)) -o BatchMode=yes $(CLOUD_USER)@$(CLOUD_HOST)
+
 .PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan \
-	verify-postgres verify-basic-auth
+	verify-postgres verify-basic-auth cloud-host cloud-reboot cloud-kubeconfig cloud-tunnel
 
 help:
 	@echo "up      - create the k3d cluster, registry and port $(HOST_HTTP_PORT), install the platform layer"
@@ -70,6 +81,10 @@ help:
 	@echo "verify-lan - check app over the LAN listener, plus a slow 50 MB download"
 	@echo "verify-postgres - run templates/postgres.yaml in a restricted namespace, query it, remove it"
 	@echo "verify-basic-auth - check app behind templates/basic-auth.yaml: 401 without, 200 with the password"
+	@echo "cloud-host - firewall, updates and k3s $(K3S_VERSION) on the cloud VM $(CLOUD_HOST) (idempotent)"
+	@echo "cloud-reboot - reboot the cloud VM and wait until k3s is ready again"
+	@echo "cloud-kubeconfig - add context $(CLOUD_CONTEXT) (through the tunnel) to your kubeconfig"
+	@echo "cloud-tunnel - forward 127.0.0.1:$(CLOUD_API_PORT) to the VM's Kubernetes API; keep it running"
 
 # Idempotent: an existing cluster is kept, the platform layer is (re)applied.
 up:
@@ -244,3 +259,27 @@ verify-lan: check-deploy
 		echo "Note: check.$$lan does not resolve through DNS here (router DNS rebinding protection?)."; \
 	fi
 	$(KCTL) delete namespace platform-check --wait=false
+
+# --- cloud VM (SPEC §10) ---------------------------------------------------------------------
+
+# K3S_VERSION is the release of k3d/cluster.yaml's image: the same k3s locally and in the cloud.
+cloud-host:
+	$(CLOUD_SSH) 'sudo sh -s $(K3S_VERSION)' < cloud/host-setup.sh
+
+cloud-reboot:
+	-$(CLOUD_SSH) 'sudo systemctl reboot'
+	@for i in $$(seq 1 60); do sleep 5; \
+		$(CLOUD_SSH) -o ConnectTimeout=5 'sudo k3s kubectl wait --for=condition=Ready node --all --timeout=120s' \
+			>/dev/null 2>&1 && { echo "VM back, node Ready."; exit 0; }; \
+	done; echo "VM not back after 5 minutes."; exit 1
+
+# The file holds the cluster's admin key: piped straight into the merge, never printed or kept.
+cloud-kubeconfig:
+	$(CLOUD_SSH) 'sudo cat /etc/rancher/k3s/k3s.yaml' \
+		| $(PYTHON) tools/cloud_kubeconfig.py --context $(CLOUD_CONTEXT) \
+			--server https://127.0.0.1:$(CLOUD_API_PORT)
+
+cloud-tunnel:
+	@echo "Forwarding 127.0.0.1:$(CLOUD_API_PORT) to the VM's 6443; Ctrl-C to stop."
+	ssh $(if $(CLOUD_KEY),-i $(CLOUD_KEY)) -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 \
+		-L 127.0.0.1:$(CLOUD_API_PORT):127.0.0.1:6443 $(CLOUD_USER)@$(CLOUD_HOST)

@@ -45,6 +45,8 @@ flowchart TB
 | `tools/lan_ip.py` | Finds this machine's LAN address for `make lan` |
 | `templates/postgres.yaml` | PostgreSQL 16 for projects to copy (SPEC §6) |
 | `templates/basic-auth.yaml` | Basic auth (SecurityPolicy) for a project's cloud route (SPEC §10) |
+| `cloud/host-setup.sh` | Prepares the cloud VM: firewall, updates, k3s (SPEC §10) |
+| `tools/cloud_kubeconfig.py` | Adds the cloud cluster to your kubeconfig as context `oci` |
 
 ## Usage
 
@@ -67,6 +69,20 @@ make verify-basic-auth  # check app behind templates/basic-auth.yaml: 401 withou
 `make up` is idempotent: it keeps an existing cluster and re-applies the platform layer. Settings:
 `HOST_HTTP_PORT` (8088), `REGISTRY_PORT` (5005), `CLUSTER` (apps), and `K3D=<path>` if k3d is not
 on the `PATH` yet.
+
+### The cloud VM
+
+The cloud cluster is k3s on an Oracle Cloud A1 VM (SPEC §10), reached over SSH with the key in
+`CLOUD_KEY` (default `~/.ssh/oci_apps`). Its Kubernetes API is not public: keep `make cloud-tunnel`
+running in a terminal of its own and use context `oci`.
+
+```bash
+make cloud-host        # firewall, updates, k3s on the VM (idempotent)
+make cloud-reboot      # after kernel updates: reboot and wait for the node
+make cloud-kubeconfig  # add context "oci" to your kubeconfig (once, or after reinstalling k3s)
+make cloud-tunnel      # 127.0.0.1:16443 -> the VM's 6443; leave it running
+kubectl --context oci get nodes
+```
 
 ### Hostnames on Windows
 

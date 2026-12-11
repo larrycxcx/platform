@@ -308,6 +308,10 @@ Variables with defaults: `CONTEXT` (`k3d-apps`), `REGISTRY` (`localhost:5005`), 
 | `make verify-lan` | Check app over the LAN listener plus a slow 50 MB download (§3.2, §4.1) |
 | `make verify-postgres` | Run `templates/postgres.yaml` in a restricted namespace, query it, remove it |
 | `make verify-basic-auth` | Check app behind `templates/basic-auth.yaml`: 401 without and with a wrong password, 200 with the right one |
+| `make cloud-host` | Cloud VM: firewall, updates and k3s at the pinned version (`cloud/host-setup.sh`, idempotent) |
+| `make cloud-reboot` | Reboot the cloud VM and wait until its node is Ready |
+| `make cloud-kubeconfig` | Add context `oci` (API through the tunnel) to the developer's kubeconfig |
+| `make cloud-tunnel` | SSH tunnel from `127.0.0.1:16443` to the VM's Kubernetes API; keep it running |
 
 ## 8. Resource budget
 
@@ -368,11 +372,23 @@ deployment raises the minor version while the platform is below 1.0.
 
 ## 10. Cloud
 
-- Oracle Cloud Always Free, Ampere A1 VM: 2 OCPU, 12 GB, Ubuntu 24.04 arm64, k3s at the pinned
-  version with `--disable traefik`.
-- The VM firewall (iptables in Oracle's Ubuntu image) and the VCN security list allow 80 and 443
-  from anywhere and 22 only from the owner's address. The Kubernetes API (6443) is not exposed;
-  it is reached through an SSH tunnel, as context `oci` in the developer's kubeconfig.
+- **The VM** (created 2026-12-11): Oracle Cloud, home region Toronto (`ca-toronto-1`, one
+  availability domain), `apps-1`, Ampere A1 with 4 OCPU and 24 GB, Ubuntu 24.04 aarch64, 100 GB
+  boot volume, VCN `apps-vcn` with public subnet `apps-public`, reserved public IP
+  `140.238.143.247`. All of it is within Always Free. The free-tier account got "out of host
+  capacity" for A1 even at 1 OCPU, so the account was upgraded to Pay As You Go, which keeps
+  Always Free and has a $1 monthly budget alert; nothing outside Always Free is to be created.
+- **k3s** at the pinned version (`K3S_VERSION`, the release of `k3d/cluster.yaml`'s image) with
+  `--disable=traefik`; ServiceLB stays and binds the Envoy Service to the node's 80 and 443, as
+  k3d's load balancer does locally. `make cloud-host` runs `cloud/host-setup.sh` over SSH:
+  firewall, package upgrades, daily unattended security updates, k3s.
+- **Firewall.** The VCN security list allows 80 and 443 from anywhere and 22 (key-only login)
+  from anywhere for now; limiting 22 to the owner's address is open, since a home address
+  changes. Oracle's image rejects everything else in iptables, and forwards nothing: the setup
+  script adds 80, 443 and the pod and service ranges (10.42.0.0/16, 10.43.0.0/16) before the
+  final REJECT and removes the FORWARD REJECT, in `/etc/iptables/rules.v4` and in the live table.
+- **Kubernetes API** (6443) is not exposed. `make cloud-tunnel` forwards `127.0.0.1:16443` to it
+  over SSH, and `make cloud-kubeconfig` adds context `oci` pointing there.
 - Projects deploy with the same targets using `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`.
 - Apps that need their public address (sign-in callbacks) get it from their cloud overlay, for
   example `https://chess.<domain>`. OAuth providers accept only HTTPS callbacks, so sign-in waits

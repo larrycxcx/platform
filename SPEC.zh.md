@@ -282,6 +282,10 @@ deploy/
 | `make verify-lan` | 通过局域网监听器访问检查应用，再慢速下载 50 MB（§3.2、§4.1） |
 | `make verify-postgres` | 在 restricted 命名空间里运行 `templates/postgres.yaml`，查询一次后删除 |
 | `make verify-basic-auth` | 给检查应用加上 `templates/basic-auth.yaml`：没有密码和密码错误时 401，密码正确时 200 |
+| `make cloud-host` | 云上虚拟机：防火墙、系统更新、固定版本的 k3s（`cloud/host-setup.sh`，可重复运行） |
+| `make cloud-reboot` | 重启云上虚拟机，等节点重新 Ready |
+| `make cloud-kubeconfig` | 把 context `oci`（经隧道访问 API）加入开发者的 kubeconfig |
+| `make cloud-tunnel` | 从 `127.0.0.1:16443` 到虚拟机 Kubernetes API 的 SSH 隧道；使用期间保持运行 |
 
 ## 8. 资源预算
 
@@ -335,11 +339,22 @@ deploy/
 
 ## 10. 云
 
-- Oracle Cloud 永久免费层，Ampere A1 虚拟机：2 OCPU、12 GB、Ubuntu 24.04 arm64，k3s 使用固定
-  版本并加上 `--disable traefik`。
-- 虚拟机的防火墙（Oracle Ubuntu 镜像里的 iptables）和 VCN 的 Security List 对所有来源开放 80 和
-  443，22 只对所有者的地址开放。Kubernetes API（6443）不对外开放；通过 SSH 隧道访问，在开发者
-  的 kubeconfig 里作为 context `oci`。
+- **虚拟机**（2026-12-11 创建）：Oracle Cloud，主区域多伦多（`ca-toronto-1`，只有一个可用域），
+  `apps-1`，Ampere A1，4 OCPU、24 GB，Ubuntu 24.04 aarch64，100 GB 启动盘，VCN `apps-vcn` 和公有
+  子网 `apps-public`，保留公网 IP `140.238.143.247`。这些都在永久免费额度内。免费账号创建 A1 时
+  即使 1 OCPU 也提示 "out of host capacity"，所以账号升级成了按量付费（Pay As You Go）；升级后
+  永久免费额度不变，并设了每月 $1 的预算提醒。不创建任何超出永久免费额度的资源。
+- **k3s** 使用固定版本（`K3S_VERSION`，与 `k3d/cluster.yaml` 镜像的版本相同），加上
+  `--disable=traefik`；保留 ServiceLB，由它把 Envoy 的 Service 绑定到节点的 80 和 443 端口，和
+  本地 k3d 负载均衡器的作用一样。`make cloud-host` 通过 SSH 运行 `cloud/host-setup.sh`：防火墙、
+  系统升级、每天自动安装安全更新、k3s。
+- **防火墙。** VCN 的 Security List 对所有来源开放 80 和 443；22（只允许密钥登录）目前也对所有
+  来源开放，是否只对所有者的地址开放待定，因为家里的地址会变。Oracle 的镜像在 iptables 里拒绝
+  其他所有连接，也不转发任何流量：配置脚本在最后的 REJECT 之前加入 80、443 以及 Pod 和 Service
+  网段（10.42.0.0/16、10.43.0.0/16），并删掉 FORWARD 的 REJECT，`/etc/iptables/rules.v4` 和当前
+  生效的规则都会改。
+- **Kubernetes API**（6443）不对外开放。`make cloud-tunnel` 通过 SSH 把 `127.0.0.1:16443` 转发到
+  它，`make cloud-kubeconfig` 加入指向那里的 context `oci`。
 - 各项目用相同的命令部署，加上 `CONTEXT=oci OVERLAY=cloud REGISTRY=ghcr.io/<owner>`。
 - 需要知道自己公开地址的应用（登录回调），从 cloud overlay 里获得，例如 `https://chess.<域名>`。
   OAuth 服务商只接受 HTTPS 的回调地址，所以登录功能要等到这个阶段。
