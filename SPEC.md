@@ -30,7 +30,7 @@ centralized logging and metrics (noted in §13).
 |---|---|---|
 | Local | One shared k3d cluster `apps` on the developer machine, all projects in it | Daily development; also the rehearsal of the cloud setup |
 | CI | One throwaway k3d cluster per project per run | Deploy smoke test of one project in isolation |
-| Cloud | One single-node k3s cluster on an Oracle Cloud Ampere A1 VM (2 OCPU, 12 GB, arm64), all projects in it | Public deployment |
+| Cloud | One single-node k3s cluster on an Oracle Cloud Ampere A1 VM (4 OCPU, 24 GB, arm64), all projects in it | Public deployment |
 
 - **Same distribution and version.** k3d runs k3s inside Docker, so all three environments run
   k3s. The k3s version is pinned once in this repository and used for local, CI and cloud:
@@ -331,16 +331,16 @@ those.
 
 ## 8. Resource budget
 
-The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tuned later:
+The cloud VM has 4 OCPU (4 cores) and 24 GB (§10). Starting quotas per namespace, tuned later:
 
 | Namespace | CPU requests | Memory requests | CPU limits | Memory limits |
 |---|---|---|---|---|
 | system and platform (k3s, Envoy, later cert-manager) | ~0.5 | ~1.5 Gi | n/a | n/a |
 | order-ops | 500m | 1Gi | 3000m | 2560Mi |
-| chess-coach | 600m | 1Gi | 2000m | 3Gi |
+| chess-coach | 600m | 1Gi (cloud: 1152Mi) | 2000m (cloud: 2250m) | 3Gi |
 | zonebreaker | 100m | 128Mi | 500m | 512Mi |
 | homepage | 50m | 64Mi | 250m | 256Mi |
-| **Sum** | ~1.75 | ~4.6 Gi | | |
+| **Sum** (cloud) | ~1.75 | ~3.8 Gi | | |
 
 - Each project sizes its quota for the worst moment of a release, not for steady state. Counted
   at that moment:
@@ -359,9 +359,11 @@ The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tune
   moment of a release, so any larger memory request must raise the quota first:
   - zonebreaker: 128Mi of 128Mi (above);
   - chess-coach, during a rolling update: PostgreSQL 256Mi plus two app pods of 384Mi = 1024Mi
-    of 1Gi; CPU 500m of 600m. A nightly backup (§10) at that moment needs 64Mi more, so its
-    quota goes to 1152Mi with the backup CronJob. While the migration Job runs (before the rollout): 400m / 768Mi.
-- Requests must fit the node (sum of CPU requests ≤ about 1.8 cores, today ~1.75). Limits may
+    of 1Gi; CPU 500m of 600m. While the migration Job runs (before the rollout): 400m / 768Mi.
+    A nightly backup (§10) at the worst moment adds 100m / 64Mi, with limits 500m / 256Mi, so
+    the cloud overlay, the only one with the CronJob, raises the quota to 1152Mi of memory
+    requests and 2250m of CPU limits (1750m for the rollout plus 500m).
+- Requests must fit the node (sum of CPU requests ≤ about 3.8 cores, today ~1.75). Limits may
   exceed it; that is overcommit, acceptable for low-traffic personal projects.
 - chess-coach is CPU-bound (engine analysis) and caps its own concurrency (engine pool size, one
   thread per engine) so it cannot starve the others; its quota enforces the upper bound.
@@ -437,8 +439,8 @@ deployment raises the minor version while the platform is below 1.0.
   ```
 
   Open is right for content meant for anyone with nothing to protect (zonebreaker) or for an app
-  with its own authentication (order-ops' API keys). A project with data or a paid backend and no
-  accounts of its own (chess-coach) needs a `SecurityPolicy`. `check_app_layer.py --cloud` rejects
+  with its own authentication (order-ops' API keys, chess-coach's Google sign-in). A project with
+  data or a paid backend and no accounts of its own needs a `SecurityPolicy`. `check_app_layer.py --cloud` rejects
   routes that have neither; a `BackendTrafficPolicy` (for example a rate limit) does not count as
   protection but is a good addition to a public route.
 - **Decided** (§14): domain `lcxwork.com` on Cloudflare DNS; TLS by cert-manager with a DNS-01
@@ -449,8 +451,11 @@ deployment raises the minor version while the platform is below 1.0.
   dump back with `pg_restore`, and uploads it to the private Object Storage bucket `apps-backups`
   in Toronto, outside the VM.
   - Objects: `<project>/daily/<UTC time>.dump`, and on the first of a month also
-    `<project>/monthly/<UTC time>.dump`. Lifecycle rules delete daily dumps after 35 days and
-    monthly ones after 400. A 30-day retention rule on the bucket blocks overwriting and deleting.
+    `<project>/monthly/<UTC time>.dump`. Two lifecycle rules per project, each limited to its
+    prefix, delete daily dumps after 35 days and monthly ones after 400; they need the IAM policy
+    `Allow service objectstorage-ca-toronto-1 to manage object-family in tenancy`. A 30-day
+    retention rule on the bucket, not locked, blocks overwriting and deleting; object versioning
+    stays off, since a bucket cannot have both.
   - Access: one pre-authenticated request per project that can only write objects below
     `<project>/`. It is the key `url` of the Secret `postgres-backup`, stored with
     `make cloud-backup-url`; it is the platform's, so it is not part of `<project>-secrets`. No
@@ -467,6 +472,8 @@ deployment raises the minor version while the platform is below 1.0.
     with the database's user and name, and scale the app up again. `--clean` keeps tables that did
     not exist at the time of the dump; to go back across a migration, recreate the schema `public`
     first and deploy the app version that matches the dump.
+  - Live: chess-coach since 2026-12-25 (UTC), URL valid until 2027-12-24. First drill the same
+    day: all 17 tables restored with the same row counts as the live database. Next: March 2027.
   - Up to 24 hours of data can be lost. Run `make cloud-backup` before deploying a migration.
   - Quota: 100m / 64Mi requested (limits 500m / 256Mi) while it runs, possibly during a rollout.
 - **Basic auth:** projects copy `templates/basic-auth.yaml` into their cloud overlay

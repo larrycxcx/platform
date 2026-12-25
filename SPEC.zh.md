@@ -27,7 +27,7 @@ homepage）。各项目自己的 SPEC 引用本文档，不再重复其内容。
 |---|---|---|
 | 本地 | 开发者电脑上一个共用的 k3d 集群 `apps`，所有项目都在里面 | 日常开发；同时也是云上环境的演练 |
 | CI | 每个项目每次运行时建一个临时的 k3d 集群 | 单独对一个项目做部署冒烟测试 |
-| 云 | Oracle Cloud Ampere A1 虚拟机（2 OCPU、12 GB、arm64）上一个单节点 k3s 集群，所有项目都在里面 | 公开部署 |
+| 云 | Oracle Cloud Ampere A1 虚拟机（4 OCPU、24 GB、arm64）上一个单节点 k3s 集群，所有项目都在里面 | 公开部署 |
 
 - **发行版和版本相同。** k3d 是在 Docker 里运行 k3s，所以三个环境运行的都是 k3s。k3s 的版本
   在本仓库里统一固定，本地、CI 和云上都使用它：`rancher/k3s:v1.36.6-k3s1`（写在
@@ -303,16 +303,16 @@ deploy/
 
 ## 8. 资源预算
 
-云上虚拟机有 2 OCPU（2 个核心）和 12 GB 内存。各命名空间的初始配额（之后再调整）：
+云上虚拟机有 4 OCPU（4 个核心）和 24 GB 内存（§10）。各命名空间的初始配额（之后再调整）：
 
 | 命名空间 | CPU requests | 内存 requests | CPU limits | 内存 limits |
 |---|---|---|---|---|
 | 系统和平台（k3s、Envoy，以后的 cert-manager） | 约 0.5 | 约 1.5 Gi | 不适用 | 不适用 |
 | order-ops | 500m | 1Gi | 3000m | 2560Mi |
-| chess-coach | 600m | 1Gi | 2000m | 3Gi |
+| chess-coach | 600m | 1Gi（云上 1152Mi） | 2000m（云上 2250m） | 3Gi |
 | zonebreaker | 100m | 128Mi | 500m | 512Mi |
 | homepage | 50m | 64Mi | 250m | 256Mi |
-| **合计** | 约 1.75 | 约 4.6 Gi | | |
+| **合计**（云上） | 约 1.75 | 约 3.8 Gi | | |
 
 - 每个项目按发布时最紧张的时刻来设定配额，而不是按平时。这个时刻要算上：
   - 滚动更新时：多出来的那个 Pod（`maxSurge`），**以及** 正在终止、仍然占用配额的旧 Pod；
@@ -327,9 +327,10 @@ deploy/
   内存 requests 的改动都要先改配额：
   - zonebreaker：128Mi / 128Mi（见上）；
   - chess-coach，滚动更新时：PostgreSQL 256Mi 加两个 384Mi 的应用 Pod = 1024Mi / 1Gi；CPU
-    500m / 600m。每晚的备份（§10）
-    如果正好同时运行，还要多 64Mi，所以加上备份 CronJob 时把配额提高到 1152Mi。迁移 Job 运行时（在滚动更新之前）：400m / 768Mi。
-- requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核，目前约 1.75）。limits 可以
+    500m / 600m。迁移 Job 运行时（在滚动更新之前）：400m / 768Mi。每晚的备份（§10）如果正好在最
+    紧张的时刻运行，requests 要多 100m / 64Mi，limits 要多 500m / 256Mi，所以只有 cloud overlay
+    （CronJob 只在那里）把配额提高到内存 requests 1152Mi、CPU limits 2250m（滚动更新 1750m 加 500m）。
+- requests 的总和必须放得进节点（CPU requests 总和约不超过 3.8 核，目前约 1.75）。limits 可以
   超过，这叫超额分配（overcommit），对访问量小的个人项目可以接受。
 - chess-coach 是 CPU 密集型的（引擎分析），自己限制并发数（引擎池大小，每个引擎一个线程），
   避免让其他项目得不到 CPU；它的配额规定了上限。
@@ -398,7 +399,7 @@ deploy/
   ```
 
   适合公开的是：本来就给所有人用、没有要保护的东西的内容（zonebreaker），或者自带认证的应用
-  （order-ops 的 API Key）。有数据或有付费后端、又没有自己账号系统的项目（chess-coach）必须加
+  （order-ops 的 API Key、chess-coach 的 Google 登录）。有数据或有付费后端、又没有自己账号系统的项目必须加
   `SecurityPolicy`。`check_app_layer.py --cloud` 会拒绝两者都没有的路由；`BackendTrafficPolicy`
   （例如限流）不算保护，但很适合加在公开路由上。
 - **已决定**（§14）：域名 `lcxwork.com`，DNS 托管在 Cloudflare；TLS 由 cert-manager 用 DNS-01
@@ -408,7 +409,9 @@ deploy/
   overlay：CronJob 在每天 UTC 08:30 执行 `pg_dump`（custom 格式），用 `pg_restore` 完整读一遍，再上传到
   多伦多的私有 Object Storage bucket `apps-backups`，不放在虚拟机上。
   - 对象名：`<项目>/daily/<UTC 时间>.dump`，每月 1 号另存 `<项目>/monthly/<UTC 时间>.dump`。清理规则在
-    35 天后删除每日备份，400 天后删除月度备份。bucket 上的 30 天保留规则禁止覆盖和删除。
+    35 天后删除每日备份，400 天后删除月度备份；每个项目两条规则，各自限定前缀，并需要 IAM 策略
+    `Allow service objectstorage-ca-toronto-1 to manage object-family in tenancy`。bucket 上的
+    30 天保留规则（不锁定）禁止覆盖和删除；对象版本控制保持关闭，两者不能同时使用。
   - 权限：每个项目一个预授权 URL，只能在 `<项目>/` 下写入。它是 Secret `postgres-backup` 的 `url` 键，
     用 `make cloud-backup-url` 录入；它属于平台，所以不放进 `<项目>-secrets`。集群里没有 Oracle 凭证，
     URL 泄露也读不到、删不掉备份。它会过期，日期写在 Secret 的注解里，到期前要换新的。
@@ -417,6 +420,8 @@ deploy/
   - 演练：在 Oracle 控制台下载一份备份，运行 `make backup-restore-check DUMP=<文件>`，和
     `make cloud-table-counts` 对比。项目的备份上线时做一次，之后每季度一次；下载的文件也是 Oracle
     之外的一份副本。
+  - 已上线：chess-coach，2026-12-25（UTC）起，URL 有效期到 2027-12-24。当天完成第一次演练：17 张表
+    全部恢复，行数和线上数据库一致。下次演练：2027 年 3 月。
   - 真正恢复会覆盖线上数据，必须先得到所有者同意：先运行 `make cloud-backup`，把应用缩到 0，再把备份
     通过管道传给 `kubectl exec -i postgres-0 -- pg_restore --clean --if-exists --no-owner
     --single-transaction`（加上数据库的用户和库名），最后恢复应用。`--clean` 会保留备份之后才新建的表；

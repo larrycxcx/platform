@@ -57,6 +57,10 @@ flowchart TB
 
 Requirements: Docker, [k3d](https://k3d.io) (`winget install k3d.k3d`), kubectl, GNU make.
 
+On Windows, run make from Git Bash, or from PowerShell as `& "C:\Program Files\Git\bin\bash.exe"
+-lc "make -C /d/Work/platform <target>"`: started directly from PowerShell, make uses cmd and the
+recipes fail.
+
 ```bash
 make up       # cluster "apps", registry localhost:5005, Envoy Gateway, Gateway "public"
 make test     # render, test the rule checker, check the check app (no cluster needed)
