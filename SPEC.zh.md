@@ -27,7 +27,7 @@ homepage）。各项目自己的 SPEC 引用本文档，不再重复其内容。
 |---|---|---|
 | 本地 | 开发者电脑上一个共用的 k3d 集群 `apps`，所有项目都在里面 | 日常开发；同时也是云上环境的演练 |
 | CI | 每个项目每次运行时建一个临时的 k3d 集群 | 单独对一个项目做部署冒烟测试 |
-| 云 | Oracle Cloud Ampere A1 虚拟机（4 OCPU、24 GB、arm64）上一个单节点 k3s 集群，所有项目都在里面 | 公开部署 |
+| 云 | Oracle Cloud Ampere A1 虚拟机（2 OCPU、12 GB、arm64）上一个单节点 k3s 集群，所有项目都在里面 | 公开部署 |
 
 - **发行版和版本相同。** k3d 是在 Docker 里运行 k3s，所以三个环境运行的都是 k3s。k3s 的版本
   在本仓库里统一固定，本地、CI 和云上都使用它：`rancher/k3s:v1.36.6-k3s1`（写在
@@ -303,7 +303,7 @@ deploy/
 
 ## 8. 资源预算
 
-云上虚拟机有 4 OCPU（4 个核心）和 24 GB 内存（§10）。各命名空间的初始配额（之后再调整）：
+云上虚拟机有 2 OCPU（2 个核心）和 12 GB 内存（§10）。各命名空间的初始配额（之后再调整）：
 
 | 命名空间 | CPU requests | 内存 requests | CPU limits | 内存 limits |
 |---|---|---|---|---|
@@ -330,7 +330,7 @@ deploy/
     500m / 600m。迁移 Job 运行时（在滚动更新之前）：400m / 768Mi。每晚的备份（§10）如果正好在最
     紧张的时刻运行，requests 要多 100m / 64Mi，limits 要多 500m / 256Mi，所以只有 cloud overlay
     （CronJob 只在那里）把配额提高到内存 requests 1152Mi、CPU limits 2250m（滚动更新 1750m 加 500m）。
-- requests 的总和必须放得进节点（CPU requests 总和约不超过 3.8 核，目前约 1.75）。limits 可以
+- requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核，目前约 1.75）。limits 可以
   超过，这叫超额分配（overcommit），对访问量小的个人项目可以接受。
 - chess-coach 是 CPU 密集型的（引擎分析），自己限制并发数（引擎池大小，每个引擎一个线程），
   避免让其他项目得不到 CPU；它的配额规定了上限。
@@ -360,10 +360,13 @@ deploy/
 ## 10. 云
 
 - **虚拟机**（2026-12-11 创建）：Oracle Cloud，主区域多伦多（`ca-toronto-1`，只有一个可用域），
-  `apps-1`，Ampere A1，4 OCPU、24 GB，Ubuntu 24.04 aarch64，100 GB 启动盘，VCN `apps-vcn` 和公有
+  `apps-1`，Ampere A1，2 OCPU、12 GB，Ubuntu 24.04 aarch64，100 GB 启动盘，VCN `apps-vcn` 和公有
   子网 `apps-public`，保留公网 IP `140.238.143.247`。这些都在永久免费额度内。免费账号创建 A1 时
   即使 1 OCPU 也提示 "out of host capacity"，所以账号升级成了按量付费（Pay As You Go）；升级后
   永久免费额度不变，并设了每月 $1 的预算提醒。不创建任何超出永久免费额度的资源。
+- **虚拟机规格和费用。** 2026-12-25 之前是 4 OCPU、24 GB。Oracle 的页面对 A1 免费额度说法不一：Always
+  Free 页面写每月 1,500 核时、9,000 GB 时（2 OCPU、12 GB），A1 页面和价目表写 3,000 和 18,000。虚拟机按
+  较低的额度设定，31 天用 1,488 和 8,928，几乎用满，所以不能再开第二台 A1。实际适用哪个，看 Cost Analysis。
 - **k3s** 使用固定版本（`K3S_VERSION`，与 `k3d/cluster.yaml` 镜像的版本相同），加上
   `--disable=traefik`；保留 ServiceLB，由它把 Envoy 的 Service 绑定到节点的 80 和 443 端口，和
   本地 k3d 负载均衡器的作用一样。`make cloud-host` 通过 SSH 运行 `cloud/host-setup.sh`：防火墙、

@@ -30,7 +30,7 @@ centralized logging and metrics (noted in §13).
 |---|---|---|
 | Local | One shared k3d cluster `apps` on the developer machine, all projects in it | Daily development; also the rehearsal of the cloud setup |
 | CI | One throwaway k3d cluster per project per run | Deploy smoke test of one project in isolation |
-| Cloud | One single-node k3s cluster on an Oracle Cloud Ampere A1 VM (4 OCPU, 24 GB, arm64), all projects in it | Public deployment |
+| Cloud | One single-node k3s cluster on an Oracle Cloud Ampere A1 VM (2 OCPU, 12 GB, arm64), all projects in it | Public deployment |
 
 - **Same distribution and version.** k3d runs k3s inside Docker, so all three environments run
   k3s. The k3s version is pinned once in this repository and used for local, CI and cloud:
@@ -331,7 +331,7 @@ those.
 
 ## 8. Resource budget
 
-The cloud VM has 4 OCPU (4 cores) and 24 GB (§10). Starting quotas per namespace, tuned later:
+The cloud VM has 2 OCPU (2 cores) and 12 GB (§10). Starting quotas per namespace, tuned later:
 
 | Namespace | CPU requests | Memory requests | CPU limits | Memory limits |
 |---|---|---|---|---|
@@ -363,7 +363,7 @@ The cloud VM has 4 OCPU (4 cores) and 24 GB (§10). Starting quotas per namespac
     A nightly backup (§10) at the worst moment adds 100m / 64Mi, with limits 500m / 256Mi, so
     the cloud overlay, the only one with the CronJob, raises the quota to 1152Mi of memory
     requests and 2250m of CPU limits (1750m for the rollout plus 500m).
-- Requests must fit the node (sum of CPU requests ≤ about 3.8 cores, today ~1.75). Limits may
+- Requests must fit the node (sum of CPU requests ≤ about 1.8 cores, today ~1.75). Limits may
   exceed it; that is overcommit, acceptable for low-traffic personal projects.
 - chess-coach is CPU-bound (engine analysis) and caps its own concurrency (engine pool size, one
   thread per engine) so it cannot starve the others; its quota enforces the upper bound.
@@ -397,11 +397,16 @@ deployment raises the minor version while the platform is below 1.0.
 ## 10. Cloud
 
 - **The VM** (created 2026-12-11): Oracle Cloud, home region Toronto (`ca-toronto-1`, one
-  availability domain), `apps-1`, Ampere A1 with 4 OCPU and 24 GB, Ubuntu 24.04 aarch64, 100 GB
+  availability domain), `apps-1`, Ampere A1 with 2 OCPU and 12 GB, Ubuntu 24.04 aarch64, 100 GB
   boot volume, VCN `apps-vcn` with public subnet `apps-public`, reserved public IP
   `140.238.143.247`. All of it is within Always Free. The free-tier account got "out of host
   capacity" for A1 even at 1 OCPU, so the account was upgraded to Pay As You Go, which keeps
   Always Free and has a $1 monthly budget alert; nothing outside Always Free is to be created.
+- **VM size and cost.** It ran with 4 OCPU and 24 GB until 2026-12-25. Oracle's pages disagree on
+  the free A1 allowance: the Always Free page says 1,500 OCPU-hours and 9,000 GB-hours a month (2
+  OCPU, 12 GB), the A1 page and the price list 3,000 and 18,000. The VM is sized for the lower
+  one, which it nearly fills (1,488 and 8,928 in 31 days), so no second A1 VM. Cost Analysis shows
+  which applies.
 - **k3s** at the pinned version (`K3S_VERSION`, the release of `k3d/cluster.yaml`'s image) with
   `--disable=traefik`; ServiceLB stays and binds the Envoy Service to the node's 80 and 443, as
   k3d's load balancer does locally. `make cloud-host` runs `cloud/host-setup.sh` over SSH:
