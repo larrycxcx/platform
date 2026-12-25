@@ -45,10 +45,13 @@ flowchart TB
 | `tools/check_app_layer.py` | Checks a project's rendered manifests against SPEC §3.1 and §6 |
 | `tools/lan_ip.py` | Finds this machine's LAN address for `make lan` |
 | `templates/postgres.yaml` | PostgreSQL 16 for projects to copy (SPEC §6) |
+| `templates/postgres-backup.yaml` | Nightly backup of that database to Object Storage, for the cloud overlay (SPEC §10) |
 | `templates/basic-auth.yaml` | Basic auth (SecurityPolicy) for a project's cloud route (SPEC §10) |
 | `cloud/host-setup.sh` | Prepares the cloud VM: firewall, updates, k3s (SPEC §10) |
 | `tools/cloud_kubeconfig.py` | Adds the cloud cluster to your kubeconfig as context `oci` |
-| `tools/put_secret.py` | Sets one Secret key from a hidden prompt (the Cloudflare token) |
+| `tools/put_secret.py` | Sets one Secret key from a hidden prompt (the Cloudflare token, backup URLs) |
+| `tools/backup_status.py` | Reports missing, overdue and expiring backups (`make cloud-status`) |
+| `tools/verify_backup.py` | The checks of `make verify-backup` |
 
 ## Usage
 
@@ -65,6 +68,8 @@ make lan      # LAN mode on: https://<name>.<ip>.sslip.io:8443 for phones (below
 make verify-lan  # check app over the LAN listener, plus a slow 50 MB download
 make lan-off  # LAN mode off
 make verify-postgres  # run templates/postgres.yaml in a restricted namespace, query it, remove it
+make verify-backup  # templates/postgres-backup.yaml: store in a stand-in bucket, refuse, restore
+make backup-restore-check DUMP=<file>  # restore a downloaded backup into a throwaway database
 make verify-basic-auth  # check app behind templates/basic-auth.yaml: 401 without, 200 with the password
 ```
 
@@ -87,7 +92,10 @@ kubectl --context oci get nodes
 make cloud-up          # Envoy Gateway, cert-manager, HTTPS listener and certificate (idempotent)
 make cloud-dns-token   # once: the Cloudflare DNS token for cert-manager, at a hidden prompt
 make cloud-verify      # https://check.lcxwork.com: 200, http 301, unknown name 404, then removed
-make cloud-status      # certificate, gateway, routes, quotas
+make cloud-status      # certificate, gateway, routes, quotas, age of the database backups
+make cloud-backup-url PROJECT=<ns> EXPIRES=<date>  # once a year: the bucket URL, hidden prompt
+make cloud-backup PROJECT=<ns>        # back a database up now, e.g. before a migration
+make cloud-table-counts PROJECT=<ns>  # rows per table, to compare with a restored backup
 ```
 
 Projects need nothing for HTTPS: a route in the cloud overlay with an `*.lcxwork.com` hostname is

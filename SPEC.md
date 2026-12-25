@@ -259,7 +259,7 @@ network, off by default:
     here first and then in each project, with a dump and restore.
   - `make test` runs the template through the rule checker; `make verify-postgres` (also in CI)
     starts it in a namespace with the restricted profile and runs a query.
-  - The backup CronJob template comes with the cloud phase.
+  - In the cloud every database has a nightly backup from `templates/postgres-backup.yaml` (§10).
 - **Secrets:** one Secret per project named `<project>-secrets`. Its keys are documented in the
   project's SPEC and are the same in every environment; only the source differs (§7). Optional
   keys are allowed (the app then runs without that feature). Keys are read one by one
@@ -314,6 +314,11 @@ those.
 | `make verify-lan` | Check app over the LAN listener plus a slow 50 MB download (§3.2, §4.1) |
 | `make verify-postgres` | Run `templates/postgres.yaml` in a restricted namespace, query it, remove it |
 | `make verify-basic-auth` | Check app behind `templates/basic-auth.yaml`: 401 without and with a wrong password, 200 with the right one |
+| `make verify-backup` | `templates/postgres-backup.yaml` against a stand-in bucket: stored, a refused upload fails, restored over damaged data |
+| `make backup-restore-check DUMP=<file>` | The restore drill (§10): a downloaded dump into a throwaway local database, rows per table |
+| `make cloud-backup-url PROJECT=<ns> EXPIRES=<date>` | Store the project's bucket URL from a hidden prompt (Secret `postgres-backup`) |
+| `make cloud-backup PROJECT=<ns>` | Back the project's database up now, for example before a migration |
+| `make cloud-table-counts PROJECT=<ns>` | Rows per table in the cloud, to compare with a drill |
 | `make cloud-host` | Cloud VM: firewall, updates and k3s at the pinned version (`cloud/host-setup.sh`, idempotent) |
 | `make cloud-reboot` | Reboot the cloud VM and wait until its node is Ready |
 | `make cloud-kubeconfig` | Add context `oci` (API through the tunnel) to the developer's kubeconfig |
@@ -321,7 +326,7 @@ those.
 | `make cloud-up` | Envoy Gateway, cert-manager and `k8s/overlays/cloud` on context `oci` (idempotent) |
 | `make cloud-dns-token` | Store the Cloudflare token for cert-manager from a hidden prompt (`tools/put_secret.py`) |
 | `make cloud-ghcr-token` | Node-wide `ghcr.io` credentials in k3s's `registries.yaml` from a hidden prompt; restarts k3s |
-| `make cloud-status` | Certificate, Gateway, routes and quotas in the cloud |
+| `make cloud-status` | Certificate, Gateway, routes and quotas in the cloud; fails when a database backup is missing or overdue |
 | `make cloud-verify` | Check app at `https://check.lcxwork.com`: 200 over HTTPS, 301 over HTTP, 404 for an unknown name, then removed |
 
 ## 8. Resource budget
@@ -354,7 +359,8 @@ The cloud VM has 2 OCPU (2 cores) and 12 GB. Starting quotas per namespace, tune
   moment of a release, so any larger memory request must raise the quota first:
   - zonebreaker: 128Mi of 128Mi (above);
   - chess-coach, during a rolling update: PostgreSQL 256Mi plus two app pods of 384Mi = 1024Mi
-    of 1Gi; CPU 500m of 600m. While the migration Job runs (before the rollout): 400m / 768Mi.
+    of 1Gi; CPU 500m of 600m. A nightly backup (§10) at that moment needs 64Mi more, so its
+    quota goes to 1152Mi with the backup CronJob. While the migration Job runs (before the rollout): 400m / 768Mi.
 - Requests must fit the node (sum of CPU requests ≤ about 1.8 cores, today ~1.75). Limits may
   exceed it; that is overcommit, acceptable for low-traffic personal projects.
 - chess-coach is CPU-bound (engine analysis) and caps its own concurrency (engine pool size, one
@@ -438,7 +444,31 @@ deployment raises the minor version while the platform is below 1.0.
 - **Decided** (§14): domain `lcxwork.com` on Cloudflare DNS; TLS by cert-manager with a DNS-01
   wildcard certificate; Secrets created by a script, GHCR credentials on the node; no load balancer in
   front of the VM, whose reserved public IP the DNS records point to.
-- **Open:** database backups (for example a nightly `pg_dump` CronJob to Object Storage, §14 Q4).
+- **Database backups** (§14 Q4). Each project with a database copies `templates/postgres-backup.yaml`
+  into its cloud overlay: a CronJob at 08:30 UTC that runs `pg_dump` (custom format), reads the
+  dump back with `pg_restore`, and uploads it to the private Object Storage bucket `apps-backups`
+  in Toronto, outside the VM.
+  - Objects: `<project>/daily/<UTC time>.dump`, and on the first of a month also
+    `<project>/monthly/<UTC time>.dump`. Lifecycle rules delete daily dumps after 35 days and
+    monthly ones after 400. A 30-day retention rule on the bucket blocks overwriting and deleting.
+  - Access: one pre-authenticated request per project that can only write objects below
+    `<project>/`. It is the key `url` of the Secret `postgres-backup`, stored with
+    `make cloud-backup-url`; it is the platform's, so it is not part of `<project>-secrets`. No
+    Oracle credential is in the cluster, and a leaked URL can neither read nor delete a backup. It
+    expires; the date is an annotation of the Secret, and a new URL is needed before it.
+  - Monitoring: `make cloud-status` fails when a database has no backup, the last success is older
+    than 26 hours, or the URL ends within 30 days. Nothing sends a message by itself yet (§13).
+  - Drill: download a dump in the Oracle console, `make backup-restore-check DUMP=<file>`, and
+    compare with `make cloud-table-counts`. Done once when a project's backup goes live, then every
+    quarter; the downloaded file is also a copy outside Oracle.
+  - Real restore, only with the owner's approval because it overwrites live data: run
+    `make cloud-backup` first, scale the app to zero, then pipe the dump into
+    `kubectl exec -i postgres-0 -- pg_restore --clean --if-exists --no-owner --single-transaction`
+    with the database's user and name, and scale the app up again. `--clean` keeps tables that did
+    not exist at the time of the dump; to go back across a migration, recreate the schema `public`
+    first and deploy the app version that matches the dump.
+  - Up to 24 hours of data can be lost. Run `make cloud-backup` before deploying a migration.
+  - Quota: 100m / 64Mi requested (limits 500m / 256Mi) while it runs, possibly during a rollout.
 - **Basic auth:** projects copy `templates/basic-auth.yaml` into their cloud overlay
   (placeholders `PROJECT_NAMESPACE` and `PROJECT_ROUTE`). It is a `SecurityPolicy` on the
   project's route that reads users from its Secret `<project>-secrets`, key `.htpasswd` (the name
@@ -447,8 +477,7 @@ deployment raises the minor version while the platform is below 1.0.
   wire. `make verify-basic-auth` (also in CI) checks 401 without and with a wrong password and
   200 with the right one. When a project gets its own accounts, it removes the file and declares
   the route public instead.
-- **Planned for the cloud phase:** a backup CronJob template next to `templates/postgres.yaml`,
-  and an OIDC example when a project needs single sign-on.
+- **Planned for the cloud phase:** an OIDC example when a project needs single sign-on.
 
 ## 11. Migrating the existing projects
 
@@ -505,12 +534,13 @@ Project notes:
    `templates/postgres.yaml` of `v0.3.0`), then homepage.
 5. **Cloud**: k3s on the A1 VM (done), cloud overlay of the platform with HTTPS and
    cert-manager (done), the basic-auth template (done, `v0.5.0`), GHCR credentials on the node
-   (done), images published by CI (zonebreaker done), Secrets, the backup CronJob template, first
+   (done), images published by CI (zonebreaker done), Secrets, the backup CronJob template (done), first
    public deployment (zonebreaker at https://zonebreaker.lcxwork.com, 2026-12-11).
 
 ## 13. Later
 
-Shared PostgreSQL server with one database per project; centralized logs and metrics (for example
+A message when a backup fails or stops (today only `make cloud-status` shows it); shared
+PostgreSQL server with one database per project; centralized logs and metrics (for example
 Loki and Prometheus); GitOps (Argo CD or Flux) for the cloud cluster; NetworkPolicies between
 namespaces, with default-deny egress and an allow list per project, written in each project's SPEC
 (chess-coach: `api.anthropic.com` for the Claude API and DNS now; Google's and Apple's sign-in
@@ -535,7 +565,10 @@ name needs an egress proxy or a CNI with DNS-aware policies; deciding that is pa
    using it, and the HTTP listener redirecting to HTTPS. Cloudflare records are "DNS only" (not
    proxied), so TLS ends at Envoy and §3.2's pass-through rule holds; a new project needs only its
    DNS record, no new certificate.
-4. Database backups and where they are stored.
+4. ~~Database backups.~~ **Decided:** a nightly `pg_dump` per project to Oracle Object Storage in
+   the home region, through a write-only pre-authenticated request (§10). Within Always Free
+   (10 GB of Standard storage on a paid account). Not encrypted with a key of our own on top of
+   Oracle's encryption: losing that key would lose every backup.
 5. ~~Network Load Balancer.~~ **Decided:** none for now. The VM gets a reserved public IP, the
    Cloudflare A records point to it, and k3s's ServiceLB publishes ports 80 and 443 on the VM.
    Reconsider only if the VM needs replacing without a DNS change or a second node is added.

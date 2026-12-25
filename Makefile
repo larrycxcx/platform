@@ -47,6 +47,15 @@ BIG_FILE_BYTES = 52428800
 PG_CHECK_NS = platform-pg-check
 PG_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/$(PG_CHECK_NS)/g' -e 's/PROJECT_DB/check_db/g' \
 	templates/postgres.yaml
+# templates/postgres-backup.yaml filled in the same way (make test, make verify-backup).
+BACKUP_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/$(PG_CHECK_NS)/g' -e 's/PROJECT_DB/check_db/g' \
+	templates/postgres-backup.yaml
+BACKUP_RENDERED = .postgres-backup-check.yaml
+# Exact row counts of the database in postgres-0, whatever its name.
+TABLE_COUNTS = exec -i postgres-0 -- sh -c 'psql -qAt -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"' \
+	< tools/table_counts.sql
+# The form of an Object Storage pre-authenticated request for a whole bucket or prefix.
+BACKUP_URL_FORM = https://[^/\s"]+/p/[^/\s"]+/n/[^/\s"]+/b/[^/\s"]+/o/
 # templates/basic-auth.yaml filled in for the check app (make test, make verify-basic-auth).
 BASIC_AUTH_TEMPLATE = sed -e 's/PROJECT_NAMESPACE/platform-check/g' -e 's/PROJECT_ROUTE/web/g' \
 	templates/basic-auth.yaml
@@ -73,7 +82,8 @@ CERT_MANAGER_VERSION ?= v1.21.3
 CURL_TLS = $(if $(filter Windows_NT,$(OS)),--ssl-no-revoke)
 
 .PHONY: help up down status hosts test verify check-deploy lan lan-off lan-ca verify-lan \
-	verify-postgres verify-basic-auth cloud-host cloud-reboot cloud-kubeconfig cloud-tunnel \
+	verify-postgres verify-basic-auth verify-backup pg-check-up backup-restore-check \
+	cloud-backup-url cloud-backup cloud-table-counts cloud-host cloud-reboot cloud-kubeconfig cloud-tunnel \
 	cloud-up cloud-dns-token cloud-ghcr-token cloud-status cloud-verify
 
 help:
@@ -89,6 +99,11 @@ help:
 	@echo "verify-lan - check app over the LAN listener, plus a slow 50 MB download"
 	@echo "verify-postgres - run templates/postgres.yaml in a restricted namespace, query it, remove it"
 	@echo "verify-basic-auth - check app behind templates/basic-auth.yaml: 401 without, 200 with the password"
+	@echo "verify-backup - back templates/postgres.yaml up to a stand-in bucket and restore it"
+	@echo "backup-restore-check - restore DUMP=<file> into a throwaway local database, count its rows"
+	@echo "cloud-backup-url - store PROJECT's bucket URL (hidden prompt; EXPIRES=<yyyy-mm-dd>)"
+	@echo "cloud-backup - back PROJECT's database up now, for example before a migration"
+	@echo "cloud-table-counts - row counts of PROJECT's tables, to compare with a restored backup"
 	@echo "cloud-host - firewall, updates and k3s $(K3S_VERSION) on the cloud VM $(CLOUD_HOST) (idempotent)"
 	@echo "cloud-reboot - reboot the cloud VM and wait until k3s is ready again"
 	@echo "cloud-kubeconfig - add context $(CLOUD_CONTEXT) (through the tunnel) to your kubeconfig"
@@ -139,6 +154,8 @@ test:
 	$(PYTHON) -c "import sys, yaml; assert len(list(yaml.safe_load_all(sys.stdin))) == 2" < k8s/lan/off.yaml
 	$(PG_TEMPLATE) | $(CHECK_LAYER) --namespace $(PG_CHECK_NS) --partial
 	@! $(PG_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder in the template."; exit 1; }
+	$(BACKUP_TEMPLATE) | $(CHECK_LAYER) --namespace $(PG_CHECK_NS) --partial
+	@! $(BACKUP_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder."; exit 1; }
 	{ $(CHECK_APP); echo ---; $(BASIC_AUTH_TEMPLATE); } \
 		| $(CHECK_LAYER) --namespace platform-check --cloud
 	@! $(BASIC_AUTH_TEMPLATE) | grep -n 'PROJECT_' || { echo "Unreplaced placeholder."; exit 1; }
@@ -171,7 +188,9 @@ verify-basic-auth: check-deploy
 
 # The PostgreSQL template on the cluster: a namespace with the restricted Pod Security profile
 # (so the template's security settings are enforced), a random password, one query, then removed.
-verify-postgres:
+pg-check-up:
+	@# The throwaway namespace may be left from an interrupted run, with old data in it.
+	$(KCTL) delete namespace $(PG_CHECK_NS) --ignore-not-found --timeout=180s
 	$(KCTL) create namespace $(PG_CHECK_NS) --dry-run=client -o yaml | $(KCTL) apply -f -
 	$(KCTL) label namespace $(PG_CHECK_NS) pod-security.kubernetes.io/enforce=restricted --overwrite
 	@$(KCTL) -n $(PG_CHECK_NS) create secret generic $(PG_CHECK_NS)-secrets \
@@ -179,10 +198,28 @@ verify-postgres:
 		--dry-run=client -o yaml | $(KCTL) apply -f -
 	$(PG_TEMPLATE) | $(KCTL) apply -f -
 	$(KCTL) -n $(PG_CHECK_NS) rollout status statefulset/postgres --timeout=300s
+
+verify-postgres: pg-check-up
 	@result=$$($(KCTL) -n $(PG_CHECK_NS) exec postgres-0 -- \
 		psql -U check_db -d check_db -tAc "select current_user || ' ' || split_part(version(), ' ', 2)"); \
 	echo "Query answered: $$result"; \
 	case "$$result" in "check_db 16."*) ;; *) echo "Unexpected answer."; exit 1;; esac
+	$(KCTL) delete namespace $(PG_CHECK_NS) --wait=false
+
+# The backup template against a stand-in for Object Storage: stored, refused, restored (§10).
+verify-backup: pg-check-up
+	$(BACKUP_TEMPLATE) > $(BACKUP_RENDERED)
+	$(PYTHON) tools/verify_backup.py --context $(CONTEXT) --namespace $(PG_CHECK_NS) \
+		--template $(BACKUP_RENDERED)
+	$(KCTL) delete namespace $(PG_CHECK_NS) --wait=false
+
+# The restore drill (§10): a downloaded dump into a throwaway database on the local cluster.
+backup-restore-check:
+	@test -f "$(DUMP)" || { echo "Usage: make backup-restore-check DUMP=<downloaded .dump file>"; exit 1; }
+	@$(MAKE) --no-print-directory pg-check-up
+	$(KCTL) -n $(PG_CHECK_NS) exec -i postgres-0 -- \
+		pg_restore --exit-on-error --no-owner --no-privileges -U check_db -d check_db < "$(DUMP)"
+	@echo "Restored. Rows per table:"; $(KCTL) -n $(PG_CHECK_NS) $(TABLE_COUNTS)
 	$(KCTL) delete namespace $(PG_CHECK_NS) --wait=false
 
 # Pushes an image to the local registry and serves it through the gateway at check.localhost,
@@ -330,6 +367,30 @@ cloud-status:
 	$(CLOUD_KCTL) -n gateway get certificate,gateway
 	$(CLOUD_KCTL) get httproute -A
 	$(CLOUD_KCTL) get resourcequota -A
+	$(PYTHON) tools/backup_status.py --context $(CLOUD_CONTEXT)
+
+# Backups (§10). The URL can only write below PROJECT/ in the bucket; it is still a secret.
+cloud-backup-url:
+	@test -n "$(PROJECT)" && test -n "$(EXPIRES)" \
+		|| { echo "Usage: make cloud-backup-url PROJECT=<namespace> EXPIRES=<yyyy-mm-dd>"; exit 1; }
+	$(PYTHON) tools/put_secret.py --context $(CLOUD_CONTEXT) --namespace $(PROJECT) \
+		--name postgres-backup --key url --pattern '$(BACKUP_URL_FORM)' \
+		--annotation platform.lcxwork.com/expires=$(EXPIRES)
+
+cloud-backup:
+	@test -n "$(PROJECT)" || { echo "Usage: make cloud-backup PROJECT=<namespace>"; exit 1; }
+	@k="$(CLOUD_KCTL) -n $(PROJECT)"; job=postgres-backup-manual-$$(date -u +%Y%m%d%H%M%S); \
+	$$k create job $$job --from=cronjob/postgres-backup || exit 1; \
+	for i in $$(seq 1 150); do \
+		s=$$($$k get job $$job -o jsonpath='{.status.conditions[?(@.status=="True")].type}'); \
+		case "$$s" in *Complete*|*Failed*) break;; esac; sleep 2; \
+	done; \
+	$$k logs job/$$job --all-containers; \
+	case "$$s" in *Complete*) echo "Backup complete.";; *) echo "Backup FAILED ($$s)."; exit 1;; esac
+
+cloud-table-counts:
+	@test -n "$(PROJECT)" || { echo "Usage: make cloud-table-counts PROJECT=<namespace>"; exit 1; }
+	@$(CLOUD_KCTL) -n $(PROJECT) $(TABLE_COUNTS)
 
 cloud-verify:
 	@$(CLOUD_KCTL) wait --for=delete namespace/platform-check --timeout=180s >/dev/null 2>&1 || true

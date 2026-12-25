@@ -19,13 +19,15 @@ VALUE = "not-a-real-token-123"
 
 
 class PutSecretTest(unittest.TestCase):
-    def run_tool(self, stdin: str, returncode: int = 0) -> tuple[int, Any, str, str]:
+    def run_tool(
+        self, stdin: str, returncode: int = 0, extra: tuple[str, ...] = ()
+    ) -> tuple[int, Any, str, str]:
         completed = mock.Mock(returncode=returncode, stderr="Error from server: denied\n")
         out, err = io.StringIO(), io.StringIO()
         with mock.patch("subprocess.run", return_value=completed) as run, \
                 mock.patch("sys.stdin", io.StringIO(stdin)), \
                 mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
-            status = tool.main(ARGS)
+            status = tool.main([*ARGS, *extra])
         return status, run, out.getvalue(), err.getvalue()
 
     def test_value_goes_to_kubectl_stdin_only(self) -> None:
@@ -48,6 +50,19 @@ class PutSecretTest(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("denied", err)
         self.assertNotIn(VALUE, out + err)
+
+    def test_value_of_the_wrong_form_changes_nothing_and_is_not_shown(self) -> None:
+        extra = ("--pattern", "https://.+/o/")
+        status, run, out, err = self.run_tool(VALUE + "\n", extra=extra)
+        self.assertEqual(status, 2)
+        run.assert_not_called()
+        self.assertNotIn(VALUE, out + err)
+        self.assertEqual(self.run_tool("https://x/p/t/o/\n", extra=extra)[0], 0)
+
+    def test_annotations_are_set(self) -> None:
+        _, run, _, _ = self.run_tool(VALUE + "\n", extra=("--annotation", "a/expires=2027-12-24"))
+        secret = yaml.safe_load(run.call_args.kwargs["input"])
+        self.assertEqual(secret["metadata"]["annotations"], {"a/expires": "2027-12-24"})
 
 
 if __name__ == "__main__":

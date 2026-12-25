@@ -1,0 +1,116 @@
+# Nightly backup of templates/postgres.yaml to Oracle Object Storage (platform SPEC §10). Copy it
+# into the project's cloud overlay (not the base: there is no bucket locally), for example:
+#
+#   sed -e 's/PROJECT_NAMESPACE/chess-coach/g' -e 's/PROJECT_DB/chess_coach/g' \
+#       platform/templates/postgres-backup.yaml > deploy/k8s/overlays/cloud/postgres-backup.yaml
+#
+#   PROJECT_NAMESPACE  the project's namespace, also its folder in the bucket
+#   PROJECT_DB         database user and database name, as in the postgres.yaml copy
+#
+# It needs two Secrets: PROJECT_NAMESPACE-secrets, key postgres-password (the project's), and
+# postgres-backup, key url: a pre-authenticated request that can only write below
+# PROJECT_NAMESPACE/ in the bucket, stored by the platform's `make cloud-backup-url`.
+#
+# Quota (§8): 100m / 64Mi requested and 500m / 256Mi as limits while a backup runs. Every attempt
+# writes objects with new names, so the bucket's retention rule never blocks a retry.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: PROJECT_NAMESPACE
+spec:
+  schedule: "30 8 * * *"  # night in Toronto
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 21600  # still run up to 6 h late, e.g. after a reboot
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 3
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: postgres-backup  # not "postgres": the Service selects that
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+            seccompProfile:
+              type: RuntimeDefault
+          initContainers:
+            # The dump is complete before anything is uploaded; pg_restore reads all of it back.
+            - name: dump
+              image: postgres:16
+              command: ["bash", "-euc"]
+              args:
+                - |
+                  date -u +%Y-%m-%dT%H%M%SZ > /backup/stamp
+                  pg_dump --format=custom --file=/backup/db.dump
+                  pg_restore --file=/dev/null /backup/db.dump
+                  echo "Dumped $PGDATABASE: $(stat -c %s /backup/db.dump) bytes."
+              env:
+                - name: PGHOST
+                  value: postgres
+                - name: PGUSER
+                  value: PROJECT_DB
+                - name: PGDATABASE
+                  value: PROJECT_DB
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: PROJECT_NAMESPACE-secrets
+                      key: postgres-password
+              resources: &resources
+                requests:
+                  cpu: 100m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext: &restricted
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts: &mounts
+                - name: backup
+                  mountPath: /backup
+          containers:
+            # The URL is a secret: curl reads it from standard input, so it is in no command line,
+            # and only the object's name is printed.
+            - name: upload
+              image: curlimages/curl:8.16.0
+              command: ["sh", "-euc"]
+              args:
+                - |
+                  stamp=$(cat /backup/stamp)
+                  put() {
+                    printf 'url = "%s%s"\n' "${BACKUP_URL%/}/" "$1" | curl --config - \
+                      --silent --show-error --fail --output /dev/null \
+                      --connect-timeout 20 --max-time 600 --upload-file /backup/db.dump
+                    echo "Uploaded $1."
+                  }
+                  put "PROJECT_NAMESPACE/daily/$stamp.dump"
+                  case "$stamp" in
+                    ????-??-01T*) put "PROJECT_NAMESPACE/monthly/$stamp.dump" ;;
+                  esac
+              env:
+                - name: BACKUP_URL
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-backup
+                      key: url
+              resources: *resources
+              securityContext: *restricted
+              volumeMounts: *mounts
+          volumes:
+            - name: backup
+              emptyDir:
+                sizeLimit: 2Gi

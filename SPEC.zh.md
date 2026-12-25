@@ -233,7 +233,7 @@ tag 检出的本仓库调用它，检查自己的每个 overlay（§9）。项�
     完成。
   - `make test` 用规则检查工具检查模板；`make verify-postgres`（CI 里也运行）在启用 restricted
     配置的命名空间里启动它并执行一次查询。
-  - 备份用的 CronJob 模板在云上阶段提供。
+  - 云上的每个数据库都用 `templates/postgres-backup.yaml` 每晚备份（§10）。
 - **密钥：** 每个项目一个名为 `<project>-secrets` 的 Secret。它的键名写在项目的 SPEC 里，在所有
   环境中都相同；只有来源不同（§7）。可以有可选的键（缺少时应用不启用对应功能）。按键逐个读取
   （`secretKeyRef`），不用 `envFrom`，所以不是合法变量名的键，例如 basic auth 用的 `.htpasswd`
@@ -286,6 +286,11 @@ deploy/
 | `make verify-lan` | 通过局域网监听器访问检查应用，再慢速下载 50 MB（§3.2、§4.1） |
 | `make verify-postgres` | 在 restricted 命名空间里运行 `templates/postgres.yaml`，查询一次后删除 |
 | `make verify-basic-auth` | 给检查应用加上 `templates/basic-auth.yaml`：没有密码和密码错误时 401，密码正确时 200 |
+| `make verify-backup` | 用模拟的 bucket 测试 `templates/postgres-backup.yaml`：能存入、上传被拒时失败、能在损坏的数据上恢复 |
+| `make backup-restore-check DUMP=<文件>` | 恢复演练（§10）：把下载的备份恢复到本地临时数据库，显示每张表的行数 |
+| `make cloud-backup-url PROJECT=<ns> EXPIRES=<日期>` | 从隐藏提示录入项目的 bucket URL（Secret `postgres-backup`） |
+| `make cloud-backup PROJECT=<ns>` | 立即备份项目的数据库，例如在迁移之前 |
+| `make cloud-table-counts PROJECT=<ns>` | 云上每张表的行数，用来和演练结果对比 |
 | `make cloud-host` | 云上虚拟机：防火墙、系统更新、固定版本的 k3s（`cloud/host-setup.sh`，可重复运行） |
 | `make cloud-reboot` | 重启云上虚拟机，等节点重新 Ready |
 | `make cloud-kubeconfig` | 把 context `oci`（经隧道访问 API）加入开发者的 kubeconfig |
@@ -293,7 +298,7 @@ deploy/
 | `make cloud-up` | 在 context `oci` 上安装 Envoy Gateway、cert-manager 和 `k8s/overlays/cloud`（可重复运行） |
 | `make cloud-dns-token` | 用隐藏输入把 Cloudflare token 存给 cert-manager（`tools/put_secret.py`） |
 | `make cloud-ghcr-token` | 用隐藏输入把 `ghcr.io` 凭证写进 k3s 的 `registries.yaml`，整个节点通用；会重启 k3s |
-| `make cloud-status` | 云上的证书、Gateway、路由和配额 |
+| `make cloud-status` | 云上的证书、Gateway、路由和配额；数据库缺少备份或备份过期时失败 |
 | `make cloud-verify` | 检查应用 `https://check.lcxwork.com`：HTTPS 返回 200，HTTP 返回 301，未知域名返回 404，然后删除 |
 
 ## 8. 资源预算
@@ -322,7 +327,8 @@ deploy/
   内存 requests 的改动都要先改配额：
   - zonebreaker：128Mi / 128Mi（见上）；
   - chess-coach，滚动更新时：PostgreSQL 256Mi 加两个 384Mi 的应用 Pod = 1024Mi / 1Gi；CPU
-    500m / 600m。迁移 Job 运行时（在滚动更新之前）：400m / 768Mi。
+    500m / 600m。每晚的备份（§10）
+    如果正好同时运行，还要多 64Mi，所以加上备份 CronJob 时把配额提高到 1152Mi。迁移 Job 运行时（在滚动更新之前）：400m / 768Mi。
 - requests 的总和必须放得进节点（CPU requests 总和约不超过 1.8 核，目前约 1.75）。limits 可以
   超过，这叫超额分配（overcommit），对访问量小的个人项目可以接受。
 - chess-coach 是 CPU 密集型的（引擎分析），自己限制并发数（引擎池大小，每个引擎一个线程），
@@ -398,15 +404,32 @@ deploy/
 - **已决定**（§14）：域名 `lcxwork.com`，DNS 托管在 Cloudflare；TLS 由 cert-manager 用 DNS-01
   签发通配证书；Secret 用脚本创建，GHCR 凭证放在节点上；虚拟机前面不加负载均衡器，DNS 记录指向虚拟机
   的保留公网 IP。
-- **待定：** 数据库备份（例如每晚用一个 CronJob 执行 `pg_dump`，存到 Object Storage，§14 Q4）。
+- **数据库备份**（§14 Q4）。有数据库的项目把 `templates/postgres-backup.yaml` 复制到自己的 cloud
+  overlay：CronJob 在每天 UTC 08:30 执行 `pg_dump`（custom 格式），用 `pg_restore` 完整读一遍，再上传到
+  多伦多的私有 Object Storage bucket `apps-backups`，不放在虚拟机上。
+  - 对象名：`<项目>/daily/<UTC 时间>.dump`，每月 1 号另存 `<项目>/monthly/<UTC 时间>.dump`。清理规则在
+    35 天后删除每日备份，400 天后删除月度备份。bucket 上的 30 天保留规则禁止覆盖和删除。
+  - 权限：每个项目一个预授权 URL，只能在 `<项目>/` 下写入。它是 Secret `postgres-backup` 的 `url` 键，
+    用 `make cloud-backup-url` 录入；它属于平台，所以不放进 `<项目>-secrets`。集群里没有 Oracle 凭证，
+    URL 泄露也读不到、删不掉备份。它会过期，日期写在 Secret 的注解里，到期前要换新的。
+  - 监控：数据库没有备份、最近一次成功超过 26 小时，或 URL 在 30 天内到期时，`make cloud-status`
+    会失败。目前还不会主动发通知（§13）。
+  - 演练：在 Oracle 控制台下载一份备份，运行 `make backup-restore-check DUMP=<文件>`，和
+    `make cloud-table-counts` 对比。项目的备份上线时做一次，之后每季度一次；下载的文件也是 Oracle
+    之外的一份副本。
+  - 真正恢复会覆盖线上数据，必须先得到所有者同意：先运行 `make cloud-backup`，把应用缩到 0，再把备份
+    通过管道传给 `kubectl exec -i postgres-0 -- pg_restore --clean --if-exists --no-owner
+    --single-transaction`（加上数据库的用户和库名），最后恢复应用。`--clean` 会保留备份之后才新建的表；
+    要跨迁移回退，先重建 schema `public`，并部署与备份对应的应用版本。
+  - 最多可能丢失 24 小时的数据。部署数据库迁移之前先运行 `make cloud-backup`。
+  - 配额：运行时请求 100m / 64Mi（上限 500m / 256Mi），可能和滚动更新同时发生。
 - **Basic auth：** 各项目把 `templates/basic-auth.yaml` 复制到自己的 cloud overlay（占位符
   `PROJECT_NAMESPACE` 和 `PROJECT_ROUTE`）。它是挂在项目路由上的 `SecurityPolicy`，从项目的 Secret
   `<project>-secrets` 的 `.htpasswd` 键读取用户（这是 Envoy Gateway 要求的键名）。Envoy 只接受 SHA
   格式（`htpasswd -nbs <用户> <密码>`，不加盐的 SHA-1），所以密码要长、要随机、不能重复使用；HTTPS
   保证它在传输中是安全的。`make verify-basic-auth`（CI 里也运行）检查没有密码和密码错误时返回
   401、密码正确时返回 200。项目有了自己的账号系统后，删掉这个文件，改为声明公开。
-- **云上阶段计划提供：** 放在 `templates/postgres.yaml` 旁边的备份 CronJob 模板；有项目需要单点登录
-  时，再提供 OIDC 示例。
+- **云上阶段计划提供：** 有项目需要单点登录时，提供 OIDC 示例。
 
 ## 11. 迁移现有项目
 
@@ -457,12 +480,12 @@ deploy/
 4. **迁移其余项目**：zonebreaker（已完成）、chess-coach（已完成，使用 `v0.3.0` 的
    `templates/postgres.yaml` 运行 PostgreSQL），然后是 homepage。
 5. **云**：A1 虚拟机上的 k3s（已完成）、带 HTTPS 和 cert-manager 的平台层云上 overlay（已完成）、
-   basic auth 模板（已完成，`v0.5.0`）、节点上的 GHCR 凭证（已完成）、由 CI 发布的镜像（zonebreaker 已完成）、Secret、备份 CronJob 模板，以及第一次公开
+   basic auth 模板（已完成，`v0.5.0`）、节点上的 GHCR 凭证（已完成）、由 CI 发布的镜像（zonebreaker 已完成）、Secret、备份 CronJob 模板（已完成），以及第一次公开
    部署（zonebreaker，https://zonebreaker.lcxwork.com，2026-12-11）。
 
 ## 13. 以后
 
-共用的 PostgreSQL 服务器，每个项目一个数据库；集中的日志和监控（例如 Loki 和 Prometheus）；
+备份失败或中断时主动发通知（现在只有 `make cloud-status` 能看到）；共用的 PostgreSQL 服务器，每个项目一个数据库；集中的日志和监控（例如 Loki 和 Prometheus）；
 云上集群使用 GitOps（Argo CD 或 Flux）；命名空间之间的 NetworkPolicy，默认拒绝出站流量，每个
 项目的允许列表写在各自的 SPEC 里（chess-coach：现在是 Claude API 的 `api.anthropic.com` 和 DNS，
 以后加上 Google 和 Apple 的登录接口）。普通的 NetworkPolicy 只能按 IP 地址匹配，不能按域名，所以
@@ -483,7 +506,9 @@ deploy/
    的 Zone → DNS → Edit 权限；Gateway `public` 上一个使用这张证书的 HTTPS 监听器，HTTP 监听器跳转到
    HTTPS。Cloudflare 的记录设为 "DNS only"（不走代理），让 TLS 在 Envoy 终止，§3.2 的原样透传规则
    继续成立；新项目只需要加一条 DNS 记录，不用再签证书。
-4. 数据库备份，以及备份存在哪里。
+4. ~~数据库备份。~~ **已决定：** 每个项目每晚执行 `pg_dump`，通过只写的预授权 URL 存到主区域的 Oracle
+   Object Storage（§10）。在 Always Free 额度内（付费账号的 Standard 存储为 10 GB）。除 Oracle 自带的
+   加密外不再加自管密钥：密钥丢失会让所有备份作废。
 5. ~~Network Load Balancer。~~ **已决定：** 暂时不加。虚拟机使用保留公网 IP，Cloudflare 的 A 记录
    指向它，k3s 的 ServiceLB 在虚拟机上发布 80 和 443 端口。只有在需要更换虚拟机又不想改 DNS，或者
    要加第二个节点时，才重新考虑。
